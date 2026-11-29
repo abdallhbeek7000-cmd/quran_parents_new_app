@@ -55,6 +55,27 @@ class DailyLogTab extends StatelessWidget {
     return "";
   }
 
+  // 📍 استخراج مكان أو أماكن التسميع بشكل موحد ومرتب
+  String _formatRecitationLocations(Map<String, dynamic> session) {
+    if (session['recitationLocations'] is List &&
+        (session['recitationLocations'] as List).isNotEmpty) {
+      final locs = (session['recitationLocations'] as List)
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (locs.isNotEmpty) return locs.join(' ، ');
+    }
+    final singleLoc = (session['recitationLocation'] ?? '').toString().trim();
+    if (singleLoc.isNotEmpty) {
+      return singleLoc
+          .split('|')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .join(' ، ');
+    }
+    return "مسجد الشيخ سعيد العبدالله";
+  }
+
   Future<String?> _getActiveCycleId() async {
     try {
       var cyclesSnap =
@@ -413,6 +434,7 @@ class DailyLogTab extends StatelessWidget {
     final bool isAbsent = session['absent'] ?? false;
     final bool isExam = session['isExam'] ?? false;
     final bool didNotRecite = session['didNotRecite'] ?? false;
+    final String locationDisplay = _formatRecitationLocations(session);
 
     int selectedJuz = 0;
     if (session.containsKey('selectedJuz') && session['selectedJuz'] != null) {
@@ -716,6 +738,12 @@ class DailyLogTab extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // 📍 عرض مكان التسميع للجلسة
+                  _buildMinimalistDetailRow(
+                      Icons.location_on_rounded, "مكان التسميع", locationDisplay,
+                      isBold: true),
+                  const SizedBox(height: 8),
+
                   if (memoSupName.isNotEmpty &&
                       revSupName.isNotEmpty &&
                       memoSupName != revSupName) ...[

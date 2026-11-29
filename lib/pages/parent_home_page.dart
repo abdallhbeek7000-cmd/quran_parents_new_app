@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import '../main.dart';
 import '../services/theme_provider.dart';
 import '../services/notification_service.dart';
 import 'login_page.dart';
@@ -23,6 +24,7 @@ class ParentHomePage extends StatefulWidget {
   final String? initialChatId;
   final String? initialTargetId;
   final bool? initialIsSupervisor;
+  final bool openChatOnStart;
 
   const ParentHomePage({
     super.key,
@@ -30,6 +32,7 @@ class ParentHomePage extends StatefulWidget {
     this.initialChatId,
     this.initialTargetId,
     this.initialIsSupervisor,
+    this.openChatOnStart = false,
   });
 
   @override
@@ -70,13 +73,17 @@ class _ParentHomePageState extends State<ParentHomePage>
   @override
   void initState() {
     super.initState();
-    _pendingChatId = widget.initialChatId;
-    _pendingTargetId = widget.initialTargetId;
-    _pendingIsSupervisor = widget.initialIsSupervisor;
+    _pendingChatId = widget.initialChatId ?? ChatLaunchRouter.pendingChatId;
+    _pendingTargetId = widget.initialTargetId ?? ChatLaunchRouter.pendingTargetId;
+    _pendingIsSupervisor =
+        widget.initialIsSupervisor ?? ChatLaunchRouter.pendingIsSupervisor;
 
-    if ((_pendingChatId != null && _pendingChatId!.isNotEmpty) ||
+    if (widget.openChatOnStart ||
+        ChatLaunchRouter.openChatTab ||
+        (_pendingChatId != null && _pendingChatId!.isNotEmpty) ||
         (_pendingTargetId != null && _pendingTargetId!.isNotEmpty)) {
       _currentTabIndex = 4;
+      ChatLaunchRouter.consume();
     }
 
     _pageController = PageController(initialPage: _currentTabIndex);
@@ -88,7 +95,7 @@ class _ParentHomePageState extends State<ParentHomePage>
       provisional: false,
     );
 
-    _setupNotificationRouting();
+    ChatLaunchRouter.triggerNonce.addListener(_onRouterChatTrigger);
 
     _bgController = AnimationController(
         vsync: this, duration: const Duration(seconds: 4))
@@ -104,49 +111,26 @@ class _ParentHomePageState extends State<ParentHomePage>
     });
   }
 
+  void _onRouterChatTrigger() {
+    if (!ChatLaunchRouter.openChatTab) return;
+    final cId = ChatLaunchRouter.pendingChatId;
+    final tId = ChatLaunchRouter.pendingTargetId;
+    final isSup = ChatLaunchRouter.pendingIsSupervisor;
+    ChatLaunchRouter.consume();
+    _navigateToChatConversation(
+      chatId: cId,
+      targetId: tId,
+      isSupervisor: isSup,
+    );
+  }
+
   @override
   void dispose() {
+    ChatLaunchRouter.triggerNonce.removeListener(_onRouterChatTrigger);
     _fcmOpenedSub?.cancel();
     _pageController.dispose();
     _bgController.dispose();
     super.dispose();
-  }
-
-  // 🔔 الاستماع للضغط على الإشعارات (سواء التطبيق بالخلفية أو مغلق بالكامل)
-  void _setupNotificationRouting() {
-    FirebaseMessaging.instance.getInitialMessage().then((RemoteMessage? msg) {
-      if (msg != null) {
-        _handleRemoteMessageTap(msg.data);
-      }
-    });
-
-    _fcmOpenedSub =
-        FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage msg) {
-      _handleRemoteMessageTap(msg.data);
-    });
-  }
-
-  void _handleRemoteMessageTap(Map<String, dynamic> data) {
-    final type = (data['type'] ?? '').toString().toLowerCase();
-    final tab = (data['tab'] ?? '').toString().toLowerCase();
-    final chatId = (data['chatId'] ?? '').toString().trim();
-    final senderId =
-        (data['senderId'] ?? data['targetId'] ?? '').toString().trim();
-
-    if (type == 'chat' ||
-        type == 'message' ||
-        tab == 'chat' ||
-        chatId.isNotEmpty) {
-      final isSup = data['isSupervisor'] == true ||
-          data['isSupervisor'].toString() == 'true' ||
-          (data['senderType']?.toString().toLowerCase() == 'supervisor');
-
-      _navigateToChatConversation(
-        chatId: chatId.isNotEmpty ? chatId : null,
-        targetId: senderId.isNotEmpty ? senderId : null,
-        isSupervisor: isSup,
-      );
-    }
   }
 
   void _navigateToChatConversation({
@@ -235,6 +219,13 @@ class _ParentHomePageState extends State<ParentHomePage>
         setState(() {
           _isLoading = false;
         });
+        if (_currentTabIndex == 4) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (_pageController.hasClients) {
+              _pageController.jumpToPage(4);
+            }
+          });
+        }
       }
     }
   }

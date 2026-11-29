@@ -54,6 +54,11 @@ class _ParentChatTabState extends State<ParentChatTab>
   Stream<DocumentSnapshot>? _supervisorDocStream;
   Stream<DocumentSnapshot>? _supervisorChatStream;
 
+  // 🎯 تتبع أوقات آخر الرسائل لترتيب الزملاء حسب الأحدث
+  final Map<String, int> _peerLastActivityMillis = {};
+  final Map<String, async.StreamSubscription<DocumentSnapshot>>
+      _peerMetaSubscriptions = {};
+
   _ChatTarget? _activeTarget;
   bool _initialChatHandled = false;
 
@@ -72,12 +77,62 @@ class _ParentChatTabState extends State<ParentChatTab>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.supervisorId != widget.supervisorId ||
         oldWidget.studentId != widget.studentId) {
+      _clearPeerSubscriptions();
       _initStreams();
     }
     if (oldWidget.initialChatId != widget.initialChatId ||
         oldWidget.initialTargetId != widget.initialTargetId) {
       _initialChatHandled = false;
       _tryOpenInitialChat();
+    }
+  }
+
+  void _clearPeerSubscriptions() {
+    for (final sub in _peerMetaSubscriptions.values) {
+      sub.cancel();
+    }
+    _peerMetaSubscriptions.clear();
+    _peerLastActivityMillis.clear();
+  }
+
+  void _syncPeerActivityListeners(List<String> peerIds) {
+    final activeSet = peerIds.toSet();
+
+    final removedKeys = _peerMetaSubscriptions.keys
+        .where((id) => !activeSet.contains(id))
+        .toList();
+    for (final id in removedKeys) {
+      _peerMetaSubscriptions[id]?.cancel();
+      _peerMetaSubscriptions.remove(id);
+      _peerLastActivityMillis.remove(id);
+    }
+
+    for (final peerId in activeSet) {
+      if (_peerMetaSubscriptions.containsKey(peerId)) continue;
+      final chatId = _buildPeerChatId(peerId);
+      final sub = FirebaseFirestore.instance
+          .collection('chats')
+          .doc(chatId)
+          .snapshots()
+          .listen((snap) {
+        if (!mounted) return;
+        int millis = 0;
+        if (snap.exists) {
+          final d = snap.data() as Map<String, dynamic>?;
+          final ts = d?['lastMessageTime'];
+          if (ts is Timestamp) {
+            millis = ts.millisecondsSinceEpoch;
+          } else if (ts is DateTime) {
+            millis = ts.millisecondsSinceEpoch;
+          }
+        }
+        final prev = _peerLastActivityMillis[peerId] ?? 0;
+        if (prev != millis) {
+          _peerLastActivityMillis[peerId] = millis;
+          setState(() {});
+        }
+      });
+      _peerMetaSubscriptions[peerId] = sub;
     }
   }
 
@@ -173,6 +228,7 @@ class _ParentChatTabState extends State<ParentChatTab>
 
   @override
   void dispose() {
+    _clearPeerSubscriptions();
     _peerSearchController.dispose();
     super.dispose();
   }
@@ -259,6 +315,35 @@ class _ParentChatTabState extends State<ParentChatTab>
       return '$hour:$min $amPm';
     }
     return '${dt.day}/${dt.month}';
+  }
+
+  String _formatSenderPrefix({
+    required Map<String, dynamic> chatData,
+    required String fallbackOtherName,
+    required bool isSupervisorChat,
+  }) {
+    final lastMsg = (chatData['lastMessage']?.toString() ?? '').trim();
+    if (lastMsg.isEmpty) return '';
+
+    final lastSenderId = chatData['lastSenderId']?.toString() ?? '';
+    final lastSenderType =
+        chatData['lastSenderType']?.toString().toLowerCase() ?? '';
+    final lastSenderName = (chatData['lastSenderName']?.toString() ?? '').trim();
+
+    final bool sentByMe = lastSenderId == widget.studentId ||
+        (lastSenderId.isEmpty &&
+            isSupervisorChat &&
+            (lastSenderType == 'parent' || lastSenderType == 'student'));
+
+    if (sentByMe) {
+      return 'أنت: ';
+    }
+
+    if (lastSenderName.isNotEmpty) {
+      return '$lastSenderName: ';
+    }
+
+    return '$fallbackOtherName: ';
   }
 
   @override
@@ -411,8 +496,14 @@ class _ParentChatTabState extends State<ParentChatTab>
                   if (chatSnap.hasData && chatSnap.data!.exists) {
                     final cData =
                         chatSnap.data!.data() as Map<String, dynamic>;
-                    if ((cData['lastMessage']?.toString() ?? '').isNotEmpty) {
-                      lastMsg = cData['lastMessage'].toString();
+                    final rawLast = (cData['lastMessage']?.toString() ?? '').trim();
+                    if (rawLast.isNotEmpty) {
+                      final prefix = _formatSenderPrefix(
+                        chatData: cData,
+                        fallbackOtherName: widget.supervisorName,
+                        isSupervisorChat: true,
+                      );
+                      lastMsg = '$prefix$rawLast';
                     }
                     timeStr =
                         _formatListTime(cData['lastMessageTime'] as Timestamp?);
@@ -684,24 +775,40 @@ class _ParentChatTabState extends State<ParentChatTab>
               }
 
               final allDocs = studentsSnap.data?.docs ?? [];
-              final peers = allDocs.where((doc) {
+              final cyclePeers = allDocs.where((doc) {
                 if (doc.id == widget.studentId) return false;
                 final data = doc.data() as Map<String, dynamic>;
                 if (data['archived'] == true || data['isDeleted'] == true) {
                   return false;
                 }
-                if (!_belongsToActiveCycle(
-                    data, activeCycleId, activeCycleName)) {
-                  return false;
-                }
+                return _belongsToActiveCycle(
+                    data, activeCycleId, activeCycleName);
+              }).toList();
+
+              final peerIds = cyclePeers.map((d) => d.id).toList();
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _syncPeerActivityListeners(peerIds);
+              });
+
+              // 🚀 ترتيب الزملاء بحيث تصعد المحادثة ذات الرسالة الأحدث للأعلى فوراً
+              cyclePeers.sort((a, b) {
+                final tA = _peerLastActivityMillis[a.id] ?? 0;
+                final tB = _peerLastActivityMillis[b.id] ?? 0;
+                if (tA != tB) return tB.compareTo(tA);
+                final nameA = ((a.data() as Map<String, dynamic>)['name'] ?? '')
+                    .toString();
+                final nameB = ((b.data() as Map<String, dynamic>)['name'] ?? '')
+                    .toString();
+                return nameA.compareTo(nameB);
+              });
+
+              final peers = cyclePeers.where((doc) {
+                if (_peerSearchQuery.isEmpty) return true;
+                final data = doc.data() as Map<String, dynamic>;
                 final name = (data['name'] ?? '').toString();
-                if (_peerSearchQuery.isNotEmpty &&
-                    !name
-                        .toLowerCase()
-                        .contains(_peerSearchQuery.toLowerCase())) {
-                  return false;
-                }
-                return true;
+                return name
+                    .toLowerCase()
+                    .contains(_peerSearchQuery.toLowerCase());
               }).toList();
 
               if (peers.isEmpty) {
@@ -756,6 +863,11 @@ class _ParentChatTabState extends State<ParentChatTab>
                     primaryColor: primaryColor,
                     accentGold: accentGold,
                     formatTime: _formatListTime,
+                    formatSenderPrefix: (cData) => _formatSenderPrefix(
+                      chatData: cData,
+                      fallbackOtherName: peerName,
+                      isSupervisorChat: false,
+                    ),
                     avatarFallback: _buildAvatarFallback(peerName, false),
                     fastCard: _buildFastCard,
                     onTap: () {
@@ -849,6 +961,7 @@ class _PeerConversationTile extends StatefulWidget {
   final Color primaryColor;
   final Color accentGold;
   final String Function(Timestamp?) formatTime;
+  final String Function(Map<String, dynamic>) formatSenderPrefix;
   final Widget avatarFallback;
   final Widget Function({
     required Widget child,
@@ -871,6 +984,7 @@ class _PeerConversationTile extends StatefulWidget {
     required this.primaryColor,
     required this.accentGold,
     required this.formatTime,
+    required this.formatSenderPrefix,
     required this.avatarFallback,
     required this.fastCard,
     required this.onTap,
@@ -903,8 +1017,10 @@ class _PeerConversationTileState extends State<_PeerConversationTile> {
 
         if (chatSnap.hasData && chatSnap.data!.exists) {
           final cData = chatSnap.data!.data() as Map<String, dynamic>;
-          if ((cData['lastMessage']?.toString() ?? '').isNotEmpty) {
-            lastMsg = cData['lastMessage'].toString();
+          final rawLast = (cData['lastMessage']?.toString() ?? '').trim();
+          if (rawLast.isNotEmpty) {
+            final prefix = widget.formatSenderPrefix(cData);
+            lastMsg = '$prefix$rawLast';
           }
           timeStr = widget.formatTime(cData['lastMessageTime'] as Timestamp?);
           final unreadKey = 'unreadBy_${widget.currentStudentId}';
@@ -1085,6 +1201,7 @@ class _LiquidConversationView extends StatefulWidget {
 
 class _LiquidConversationViewState extends State<_LiquidConversationView> {
   final TextEditingController _messageController = TextEditingController();
+  final TextEditingController _searchController = TextEditingController();
   final FocusNode _inputFocusNode = FocusNode();
   final ScrollController _scrollController = ScrollController();
 
@@ -1103,6 +1220,8 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
   bool _isUploading = false;
   String _uploadStatusText = '';
   String _activeFilter = 'all';
+  String _searchQuery = '';
+  bool _showSearchBar = false;
   Map<String, dynamic>? _replyingTo;
   bool _showScrollDown = false;
 
@@ -1119,7 +1238,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
         .doc(widget.target.chatId)
         .collection('messages')
         .orderBy('timestamp', descending: true)
-        .limit(80)
+        .limit(100)
         .snapshots();
 
     _scrollController.addListener(_onScroll);
@@ -1131,6 +1250,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
     _scrollController.removeListener(_onScroll);
     _audioRecorder.dispose();
     _messageController.dispose();
+    _searchController.dispose();
     _inputFocusNode.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -1174,7 +1294,13 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
     return false;
   }
 
+  bool _isMessageDeleted(Map<String, dynamic> msg) => msg['isDeleted'] == true;
+
+  bool _isMessageEdited(Map<String, dynamic> msg) =>
+      msg['edited'] == true && !_isMessageDeleted(msg);
+
   String _detectMessageType(Map<String, dynamic> msg) {
+    if (_isMessageDeleted(msg)) return 'deleted';
     final t = msg['type']?.toString().toLowerCase() ?? '';
     if (t == 'image' || t == 'audio') return t;
     if ((msg['imageUrl']?.toString() ?? '').isNotEmpty) return 'image';
@@ -1364,6 +1490,8 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
       'senderType': widget.target.isSupervisor ? 'parent' : 'student',
       'type': 'text',
       'text': text,
+      'edited': false,
+      'isDeleted': false,
       'timestamp': FieldValue.serverTimestamp(),
       'reactions': {},
     };
@@ -1395,6 +1523,8 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
       'senderType': widget.target.isSupervisor ? 'parent' : 'student',
       'type': type,
       'text': '',
+      'edited': false,
+      'isDeleted': false,
       'timestamp': FieldValue.serverTimestamp(),
       'reactions': {},
     };
@@ -1433,6 +1563,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
         'lastMessageTime': FieldValue.serverTimestamp(),
         'lastSenderType': 'parent',
         'lastSenderId': widget.currentStudentId,
+        'lastSenderName': widget.currentStudentName,
         'unreadBySupervisor': FieldValue.increment(1),
       }, SetOptions(merge: true));
 
@@ -1469,6 +1600,151 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
         );
       }
     }
+  }
+
+  Future<void> _showEditMessageDialog(
+      String messageId, String currentText) async {
+    final controller = TextEditingController(text: currentText);
+    final bool isDark = widget.isDarkMode;
+
+    final String? updatedText = await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: isDark ? const Color(0xff1e293b) : Colors.white,
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+          title: Row(
+            children: [
+              Icon(Icons.edit_rounded,
+                  color: isDark ? accentGold : primaryColor, size: 20),
+              const SizedBox(width: 8),
+              Text(
+                "تعديل الرسالة",
+                style: TextStyle(
+                  fontFamily: 'Cairo',
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                  color: isDark ? Colors.white : primaryColor,
+                ),
+              ),
+            ],
+          ),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLines: 5,
+            minLines: 1,
+            style: TextStyle(
+              fontFamily: 'Cairo',
+              fontSize: 13.5,
+              color: isDark ? Colors.white : Colors.black87,
+            ),
+            decoration: InputDecoration(
+              hintText: "اكتب النص الجديد...",
+              hintStyle: TextStyle(
+                fontFamily: 'Cairo',
+                fontSize: 12,
+                color: isDark ? Colors.white38 : Colors.grey.shade500,
+              ),
+              filled: true,
+              fillColor: isDark
+                  ? Colors.white.withOpacity(0.05)
+                  : Colors.grey.shade100,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide(color: accentGold.withOpacity(0.45)),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide(color: accentGold, width: 1.5),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(
+                "إلغاء",
+                style: TextStyle(
+                  fontFamily: 'Cairo',
+                  fontWeight: FontWeight.bold,
+                  color: isDark ? Colors.white60 : Colors.grey.shade600,
+                ),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: primaryColor,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: accentGold.withOpacity(0.7)),
+                ),
+              ),
+              onPressed: () {
+                final val = controller.text.trim();
+                if (val.isNotEmpty) {
+                  Navigator.pop(ctx, val);
+                }
+              },
+              child: Text(
+                "حفظ التعديل",
+                style: TextStyle(
+                  fontFamily: 'Cairo',
+                  fontWeight: FontWeight.bold,
+                  color: accentGold,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+
+    controller.dispose();
+
+    if (updatedText != null &&
+        updatedText.isNotEmpty &&
+        updatedText != currentText) {
+      await FirebaseFirestore.instance
+          .collection('chats')
+          .doc(widget.target.chatId)
+          .collection('messages')
+          .doc(messageId)
+          .set({
+        'text': updatedText,
+        'edited': true,
+        'editedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+
+      await FirebaseFirestore.instance
+          .collection('chats')
+          .doc(widget.target.chatId)
+          .set({
+        'lastMessage': updatedText,
+      }, SetOptions(merge: true));
+
+      HapticFeedback.lightImpact();
+    }
+  }
+
+  Future<void> _markMessageAsDeleted(String messageId) async {
+    await FirebaseFirestore.instance
+        .collection('chats')
+        .doc(widget.target.chatId)
+        .collection('messages')
+        .doc(messageId)
+        .set({
+      'isDeleted': true,
+      'deletedAt': FieldValue.serverTimestamp(),
+      'text': '',
+      'imageUrl': FieldValue.delete(),
+      'audioUrl': FieldValue.delete(),
+      'duration': FieldValue.delete(),
+      'reactions': {},
+    }, SetOptions(merge: true));
+
+    HapticFeedback.mediumImpact();
   }
 
   void _scrollToBottom() {
@@ -1622,6 +1898,8 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
     required String messageText,
     required bool isMe,
   }) {
+    if (msgType == 'deleted') return;
+
     HapticFeedback.mediumImpact();
     final bool isDark = widget.isDarkMode;
     const emojis = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -1693,6 +1971,25 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                   _inputFocusNode.requestFocus();
                 },
               ),
+              if (isMe && msgType == 'text')
+                ListTile(
+                  dense: true,
+                  leading: Icon(Icons.edit_rounded,
+                      color: isDark ? accentGold : primaryColor),
+                  title: Text(
+                    "تعديل الرسالة",
+                    style: TextStyle(
+                      fontFamily: 'Cairo',
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13.5,
+                      color: isDark ? Colors.white : Colors.black87,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    _showEditMessageDialog(messageId, messageText);
+                  },
+                ),
               if (msgType == 'text' && messageText.isNotEmpty)
                 ListTile(
                   dense: true,
@@ -1728,12 +2025,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                   ),
                   onTap: () async {
                     Navigator.pop(sheetCtx);
-                    await FirebaseFirestore.instance
-                        .collection('chats')
-                        .doc(widget.target.chatId)
-                        .collection('messages')
-                        .doc(messageId)
-                        .delete();
+                    await _markMessageAsDeleted(messageId);
                   },
                 ),
             ],
@@ -1780,8 +2072,8 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                       decoration: BoxDecoration(
                         color: accentGold.withOpacity(0.16),
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                            color: accentGold.withOpacity(0.35)),
+                        border:
+                            Border.all(color: accentGold.withOpacity(0.35)),
                       ),
                       child: IconButton(
                         onPressed: widget.onBack,
@@ -1865,12 +2157,82 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                         ],
                       ),
                     ),
+                    IconButton(
+                      tooltip: "بحث داخل المحادثة",
+                      onPressed: () {
+                        setState(() {
+                          _showSearchBar = !_showSearchBar;
+                          if (!_showSearchBar) {
+                            _searchQuery = '';
+                            _searchController.clear();
+                          }
+                        });
+                      },
+                      icon: Icon(
+                        _showSearchBar
+                            ? Icons.search_off_rounded
+                            : Icons.search_rounded,
+                        size: 20,
+                        color: isDark ? accentGold : primaryColor,
+                      ),
+                    ),
                   ],
                 ),
               ),
             ),
           ),
         ),
+        if (_showSearchBar)
+          Container(
+            margin: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? const Color(0xff182438).withOpacity(0.92)
+                  : Colors.white.withOpacity(0.95),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: accentGold.withOpacity(0.45)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.search_rounded,
+                    size: 18, color: isDark ? accentGold : primaryColor),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _searchController,
+                    onChanged: (v) => setState(() => _searchQuery = v.trim()),
+                    style: TextStyle(
+                      fontFamily: 'Cairo',
+                      fontSize: 12.5,
+                      color: isDark ? Colors.white : Colors.black87,
+                    ),
+                    decoration: InputDecoration(
+                      hintText: "ابحث عن كلمة في هذه المحادثة...",
+                      hintStyle: TextStyle(
+                        fontFamily: 'Cairo',
+                        fontSize: 11.5,
+                        color: isDark ? Colors.white38 : Colors.grey.shade500,
+                      ),
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                    ),
+                  ),
+                ),
+                if (_searchQuery.isNotEmpty)
+                  GestureDetector(
+                    onTap: () {
+                      _searchController.clear();
+                      setState(() => _searchQuery = '');
+                    },
+                    child: Icon(Icons.close_rounded,
+                        size: 16,
+                        color: isDark ? Colors.white54 : Colors.grey.shade600),
+                  ),
+              ],
+            ),
+          ),
         SizedBox(
           height: 36,
           child: ListView(
@@ -1914,11 +2276,22 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                       final filtered = rawDocs.where((doc) {
                         final map = doc.data() as Map<String, dynamic>;
                         final type = _detectMessageType(map);
+                        final text =
+                            (map['text'] ?? map['message'] ?? '').toString();
+
                         if (_activeFilter == 'image' && type != 'image') {
                           return false;
                         }
                         if (_activeFilter == 'audio' && type != 'audio') {
                           return false;
+                        }
+                        if (_searchQuery.isNotEmpty) {
+                          if (type == 'deleted') return false;
+                          if (!text
+                              .toLowerCase()
+                              .contains(_searchQuery.toLowerCase())) {
+                            return false;
+                          }
                         }
                         return true;
                       }).toList();
@@ -1930,17 +2303,18 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                 horizontal: 26, vertical: 28),
                             decoration: BoxDecoration(
                               color: isDark
-                                  ? const Color(0xff182438)
-                                      .withOpacity(0.85)
+                                  ? const Color(0xff182438).withOpacity(0.85)
                                   : Colors.white.withOpacity(0.9),
                               borderRadius: BorderRadius.circular(26),
-                              border: Border.all(
-                                  color: accentGold.withOpacity(0.4)),
+                              border:
+                                  Border.all(color: accentGold.withOpacity(0.4)),
                             ),
                             child: Text(
-                              _activeFilter != 'all'
-                                  ? "لا توجد رسائل ضمن هذا الفلتر"
-                                  : "ابدأ المحادثة الآن برسالة نصية أو صوتية أو صورة!",
+                              _searchQuery.isNotEmpty
+                                  ? "لا توجد رسائل مطابقة لبحثك"
+                                  : (_activeFilter != 'all'
+                                      ? "لا توجد رسائل ضمن هذا الفلتر"
+                                      : "ابدأ المحادثة الآن برسالة نصية أو صوتية أو صورة!"),
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 fontFamily: 'Cairo',
@@ -1967,10 +2341,12 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                           final dt = _extractDateTime(msg);
                           final timeString = _formatTime(dt);
                           final msgType = _detectMessageType(msg);
+                          final bool isDeleted = msgType == 'deleted';
+                          final bool isEdited = _isMessageEdited(msg);
                           final messageText =
                               (msg['text'] ?? msg['message'] ?? '').toString();
                           final Map<String, dynamic>? replyTo =
-                              msg['replyTo'] is Map
+                              (!isDeleted && msg['replyTo'] is Map)
                                   ? Map<String, dynamic>.from(msg['replyTo'])
                                   : null;
 
@@ -1985,7 +2361,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                               (olderDt == null || !_isSameDay(dt, olderDt));
 
                           final Map<String, dynamic> reactions =
-                              msg['reactions'] is Map
+                              (!isDeleted && msg['reactions'] is Map)
                                   ? Map<String, dynamic>.from(msg['reactions'])
                                   : {};
                           final List<String> displayEmojis = reactions.values
@@ -2010,8 +2386,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                           : Colors.white.withOpacity(0.9),
                                       borderRadius: BorderRadius.circular(18),
                                       border: Border.all(
-                                        color:
-                                            accentGold.withOpacity(0.45),
+                                        color: accentGold.withOpacity(0.45),
                                       ),
                                     ),
                                     child: Text(
@@ -2020,8 +2395,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                         fontFamily: 'Cairo',
                                         fontSize: 11,
                                         fontWeight: FontWeight.bold,
-                                        color:
-                                            isDark ? accentGold : primaryColor,
+                                        color: isDark ? accentGold : primaryColor,
                                       ),
                                     ),
                                   ),
@@ -2038,14 +2412,32 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                     maxWidth: screenWidth * 0.78,
                                   ),
                                   child: GestureDetector(
-                                    onLongPress: () => _showMessageActions(
-                                      messageId: docId,
-                                      msgType: msgType,
-                                      messageText: messageText,
-                                      isMe: isMe,
-                                    ),
+                                    onDoubleTap: isDeleted
+                                        ? null
+                                        : () {
+                                            HapticFeedback.lightImpact();
+                                            FirebaseFirestore.instance
+                                                .collection('chats')
+                                                .doc(widget.target.chatId)
+                                                .collection('messages')
+                                                .doc(docId)
+                                                .set({
+                                              'reactions': {
+                                                widget.currentStudentId: '❤️'
+                                              }
+                                            }, SetOptions(merge: true));
+                                          },
+                                    onLongPress: isDeleted
+                                        ? null
+                                        : () => _showMessageActions(
+                                              messageId: docId,
+                                              msgType: msgType,
+                                              messageText: messageText,
+                                              isMe: isMe,
+                                            ),
                                     child: Container(
-                                      padding: msgType == 'image' &&
+                                      padding: !isDeleted &&
+                                              msgType == 'image' &&
                                               replyTo == null
                                           ? const EdgeInsets.fromLTRB(6, 6, 6, 8)
                                           : const EdgeInsets.fromLTRB(
@@ -2059,21 +2451,30 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                           bottomRight:
                                               Radius.circular(isMe ? 22 : 5),
                                         ),
-                                        color: isMe
-                                            ? primaryColor
-                                            : (isDark
-                                                ? const Color(0xff1e293b)
-                                                    .withOpacity(0.95)
-                                                : Colors.white
-                                                    .withOpacity(0.96)),
+                                        color: isDeleted
+                                            ? (isDark
+                                                ? Colors.white.withOpacity(0.05)
+                                                : Colors.grey.shade200
+                                                    .withOpacity(0.85))
+                                            : (isMe
+                                                ? primaryColor
+                                                : (isDark
+                                                    ? const Color(0xff1e293b)
+                                                        .withOpacity(0.95)
+                                                    : Colors.white
+                                                        .withOpacity(0.96))),
                                         border: Border.all(
-                                          color: isMe
-                                              ? accentGold.withOpacity(0.5)
-                                              : (isDark
-                                                  ? Colors.white
-                                                      .withOpacity(0.14)
-                                                  : accentGold
-                                                      .withOpacity(0.25)),
+                                          color: isDeleted
+                                              ? (isDark
+                                                  ? Colors.white12
+                                                  : Colors.grey.shade300)
+                                              : (isMe
+                                                  ? accentGold.withOpacity(0.5)
+                                                  : (isDark
+                                                      ? Colors.white
+                                                          .withOpacity(0.14)
+                                                      : accentGold
+                                                          .withOpacity(0.25))),
                                           width: 1.1,
                                         ),
                                       ),
@@ -2084,7 +2485,33 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                         children: [
                                           if (replyTo != null)
                                             _buildReplyPreview(replyTo, isMe),
-                                          if (msgType == 'audio')
+                                          if (isDeleted)
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.block_rounded,
+                                                  size: 14,
+                                                  color: isDark
+                                                      ? Colors.white54
+                                                      : Colors.grey.shade600,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Text(
+                                                  "تم حذف هذه الرسالة",
+                                                  style: TextStyle(
+                                                    fontFamily: 'Cairo',
+                                                    fontStyle: FontStyle.italic,
+                                                    fontSize: 12.5,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: isDark
+                                                        ? Colors.white54
+                                                        : Colors.grey.shade600,
+                                                  ),
+                                                ),
+                                              ],
+                                            )
+                                          else if (msgType == 'audio')
                                             _StudentAudioPlayer(
                                               audioUrl:
                                                   msg['audioUrl']?.toString() ??
@@ -2164,6 +2591,22 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                                         fontSize: 12)),
                                                 const SizedBox(width: 6),
                                               ],
+                                              if (isEdited) ...[
+                                                Text(
+                                                  "معدّلة",
+                                                  style: TextStyle(
+                                                    fontFamily: 'Cairo',
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: isMe
+                                                        ? accentGold
+                                                        : (isDark
+                                                            ? accentGold
+                                                            : primaryColor),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 5),
+                                              ],
                                               Text(
                                                 timeString,
                                                 style: TextStyle(
@@ -2177,7 +2620,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
                                                           : Colors.black45),
                                                 ),
                                               ),
-                                              if (isMe) ...[
+                                              if (isMe && !isDeleted) ...[
                                                 const SizedBox(width: 4),
                                                 Icon(
                                                   Icons.done_all_rounded,

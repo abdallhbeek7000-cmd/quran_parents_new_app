@@ -1,3 +1,4 @@
+import 'dart:core';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -15,7 +16,7 @@ class SummaryTab extends StatelessWidget {
   final int bad;
   final bool isDarkMode;
 
-  const SummaryTab({
+  SummaryTab({
     super.key,
     required this.studentData,
     required this.sessionSnapshot,
@@ -31,7 +32,7 @@ class SummaryTab extends StatelessWidget {
   final Color primaryColor = const Color(0xff425c75);
   final Color goldColor = const Color(0xffD4AF37);
 
-  static const List<String> _weekOrder = [
+  static const _weekOrder = <String>[
     'السبت',
     'الأحد',
     'الإثنين',
@@ -43,7 +44,7 @@ class SummaryTab extends StatelessWidget {
 
   DateTime _parseDate(String dateStr) {
     try {
-      List<String> parts = dateStr.split('-');
+      final parts = dateStr.split('-');
       if (parts.length == 3) {
         return DateTime(
             int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
@@ -125,7 +126,7 @@ class SummaryTab extends StatelessWidget {
           .toString()
           .trim();
 
-      if (rawDays is List) {
+      if (rawDays is Iterable<dynamic>) {
         for (var item in rawDays) {
           final day = _normalizeDayName(item.toString());
           if (day != null) {
@@ -142,7 +143,6 @@ class SummaryTab extends StatelessWidget {
       }
     }
 
-    // ترتيب النتائج حسب ترتيب أيام الأسبوع
     final Map<String, String> ordered = {};
     for (final day in _weekOrder) {
       if (result.containsKey(day)) {
@@ -153,8 +153,7 @@ class SummaryTab extends StatelessWidget {
   }
 
   /// تجميع الأيام التي لها نفس الفترة معاً، وفصل الأيام ذات الفترة المختلفة
-  List<Map<String, dynamic>> _groupDaysByPeriod(
-      Map<String, String> dayMap) {
+  List<Map<String, dynamic>> _groupDaysByPeriod(Map<String, String> dayMap) {
     final Map<String, List<String>> grouped = {};
 
     for (final day in _weekOrder) {
@@ -238,7 +237,7 @@ class SummaryTab extends StatelessWidget {
   /// بطاقة أيام الدوام: الأيام المتشابهة بالفترة معاً، والمختلفة لوحدها
   Widget _buildScheduleAndPeriodShowcase(
     Map<String, String> dayPeriodMap,
-    List<Map<String, dynamic>> groupedPeriods,
+    List<dynamic> groupedPeriods,
   ) {
     final Set<String> activeDays = dayPeriodMap.keys.toSet();
     final int totalDaysCount = activeDays.length;
@@ -424,8 +423,8 @@ class SummaryTab extends StatelessWidget {
                   children: groupedPeriods.asMap().entries.map((entry) {
                     final int idx = entry.key;
                     final String period = entry.value['period'] as String;
-                    final List<String> daysInGroup =
-                        entry.value['days'] as List<String>;
+                    final Iterable<String> daysInGroup =
+                      entry.value['days'] as Iterable<String>;
                     final bool isLast = idx == groupedPeriods.length - 1;
 
                     IconData periodIcon = Icons.wb_twilight_rounded;
@@ -1238,25 +1237,30 @@ class SummaryTab extends StatelessWidget {
     );
   }
 
+  int? _extractMaxPageFromText(String text) {
+    if (text.trim().isEmpty) return null;
+    final matches = RegExp(r'\d+').allMatches(text);
+    int? maxVal;
+    for (final m in matches) {
+      final val = int.tryParse(m.group(0)!);
+      if (val != null && val > 0 && val <= 604) {
+        if (maxVal == null || val > maxVal) {
+          maxVal = val;
+        }
+      }
+    }
+    return maxVal;
+  }
+
   Widget _buildQuranProgressSection(String? activeCycleId) {
     bool isCompleted = studentData['studentType'] == 'completed';
     double savedPages = 0.0;
 
-    if (studentData.containsKey('customLastPage') &&
-        studentData['customLastPage'] != null) {
-      double customVal =
-          double.tryParse(studentData['customLastPage'].toString()) ?? 0.0;
-      if (customVal > 0) {
-        savedPages = customVal;
-      }
-    }
-
-    if (savedPages == 0 &&
-        sessionSnapshot.hasData &&
-        sessionSnapshot.data!.docs.isNotEmpty) {
+    var sortedSessions = <QueryDocumentSnapshot>[];
+    if (sessionSnapshot.hasData && sessionSnapshot.data!.docs.isNotEmpty) {
       var sessionDocs = sessionSnapshot.data!.docs;
 
-      List<QueryDocumentSnapshot> sortedSessions = List.from(sessionDocs)
+      sortedSessions = List.from(sessionDocs)
         ..retainWhere((doc) {
           var data = doc.data() as Map;
           bool activeOk = (activeCycleId == null ||
@@ -1285,56 +1289,62 @@ class SummaryTab extends StatelessWidget {
         }
         return dateComparison;
       });
+    }
 
+    if (isCompleted) {
+      // 🎯 للطلاب الخاتمين: نأخذ أعلى رقم صفحة في خانة farReview من آخر جلسة
       for (var doc in sortedSessions) {
-        var data = doc.data() as Map;
-
-        double? extractedVal =
-            double.tryParse(data['memorizedPages']?.toString() ?? '') ??
-                double.tryParse(data['totalMemorizedPages']?.toString() ?? '') ??
-                double.tryParse(
-                    data['total_memorized_pages']?.toString() ?? '') ??
-                double.tryParse(data['totalMemorized']?.toString() ?? '') ??
-                double.tryParse(
-                    data['totalMemorizationPages']?.toString() ?? '') ??
-                double.tryParse(data['totalPages']?.toString() ?? '') ??
-                double.tryParse(data['end_page']?.toString() ?? '');
-
-        if (extractedVal != null && extractedVal > 0) {
-          savedPages = extractedVal;
-          break;
-        }
-
-        if (isCompleted) {
-          String fRev = data['farReview']?.toString() ??
-              data['review']?.toString() ??
-              '';
-          if (fRev.isNotEmpty) {
-            RegExp exp = RegExp(r'\d+');
-            Iterable<Match> matches = exp.allMatches(fRev);
-            int currentMax = 0;
-            for (var m in matches) {
-              int? val = int.tryParse(m.group(0)!);
-              if (val != null && val > currentMax && val <= 604) {
-                currentMax = val;
-              }
-            }
-            if (currentMax > 0) {
-              savedPages = currentMax.toDouble();
-              break;
-            }
+        var data = doc.data() as Map<String, dynamic>;
+        final farRev = data['farReview']?.toString() ?? '';
+        if (farRev.trim().isNotEmpty) {
+          final maxPage = _extractMaxPageFromText(farRev);
+          if (maxPage != null) {
+            savedPages = maxPage.toDouble();
+            break;
           }
         }
       }
-    }
+    } else {
+      if (studentData.containsKey('customLastPage') &&
+          studentData['customLastPage'] != null) {
+        double customVal =
+            double.tryParse(studentData['customLastPage'].toString()) ?? 0.0;
+        if (customVal > 0) {
+          savedPages = customVal;
+        }
+      }
 
-    if (savedPages == 0) {
-      savedPages =
-          double.tryParse(studentData['memorizedPages']?.toString() ?? '') ??
-              double.tryParse(studentData['end_page']?.toString() ?? '') ??
-              double.tryParse(studentData['lastPage']?.toString() ?? '') ??
-              double.tryParse(studentData['pagesCount']?.toString() ?? '') ??
-              0.0;
+      if (savedPages == 0 && sortedSessions.isNotEmpty) {
+        for (var doc in sortedSessions) {
+          var data = doc.data() as Map;
+
+          double? extractedVal =
+              double.tryParse(data['memorizedPages']?.toString() ?? '') ??
+                  double.tryParse(
+                      data['totalMemorizedPages']?.toString() ?? '') ??
+                  double.tryParse(
+                      data['total_memorized_pages']?.toString() ?? '') ??
+                  double.tryParse(data['totalMemorized']?.toString() ?? '') ??
+                  double.tryParse(
+                      data['totalMemorizationPages']?.toString() ?? '') ??
+                  double.tryParse(data['totalPages']?.toString() ?? '') ??
+                  double.tryParse(data['end_page']?.toString() ?? '');
+
+          if (extractedVal != null && extractedVal > 0) {
+            savedPages = extractedVal;
+            break;
+          }
+        }
+      }
+
+      if (savedPages == 0) {
+        savedPages =
+            double.tryParse(studentData['memorizedPages']?.toString() ?? '') ??
+                double.tryParse(studentData['end_page']?.toString() ?? '') ??
+                double.tryParse(studentData['lastPage']?.toString() ?? '') ??
+                double.tryParse(studentData['pagesCount']?.toString() ?? '') ??
+                0.0;
+      }
     }
 
     double totalQuranPages = 604.0;
@@ -1362,72 +1372,103 @@ class SummaryTab extends StatelessWidget {
       margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
       child: _buildGlassContainer(
         padding: const EdgeInsets.all(18),
-        customBorderColor: progressColor.withOpacity(0.35),
+        customColor: isDarkMode
+            ? const Color(0xff182234).withOpacity(0.78)
+            : Colors.white.withOpacity(0.86),
+        customBorderColor: progressColor.withOpacity(isDarkMode ? 0.42 : 0.35),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                Icon(
-                    isCompleted
-                        ? Icons.autorenew_rounded
-                        : Icons.auto_stories_rounded,
-                    color: progressColor,
-                    size: 18),
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: progressColor.withOpacity(0.14),
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(
+                      isCompleted
+                          ? Icons.autorenew_rounded
+                          : Icons.auto_stories_rounded,
+                      color: isDarkMode ? goldColor : progressColor,
+                      size: 18),
+                ),
                 const SizedBox(width: 8),
-                Text(title,
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                        color: isDarkMode ? Colors.white : primaryColor,
-                        fontFamily: 'Cairo')),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(subtitle,
-                    style: TextStyle(
-                        fontSize: 11,
-                        color:
-                            isDarkMode ? Colors.white70 : Colors.grey.shade700,
-                        fontWeight: FontWeight.bold,
-                        fontFamily: 'Cairo')),
+                Expanded(
+                  child: Text(title,
+                      style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                          color: isDarkMode ? Colors.white : primaryColor,
+                          fontFamily: 'Cairo')),
+                ),
                 Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                     decoration: BoxDecoration(
-                        color: progressColor.withOpacity(0.15),
-                        borderRadius: BorderRadius.circular(8)),
+                        gradient: LinearGradient(
+                          colors: [
+                            progressColor.withOpacity(0.18),
+                            goldColor.withOpacity(0.2),
+                          ],
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: goldColor.withOpacity(0.45))),
                     child: Text(
                         "${(progressPercentage * 100).toStringAsFixed(1)}%",
                         style: TextStyle(
                             fontWeight: FontWeight.bold,
                             fontSize: 12,
-                            color: progressColor,
+                            color: isDarkMode ? goldColor : progressColor,
                             fontFamily: 'Cairo'))),
               ],
             ),
+            const SizedBox(height: 12),
+            Text(subtitle,
+                style: TextStyle(
+                    fontSize: 11,
+                    color: isDarkMode ? Colors.white70 : Colors.grey.shade700,
+                    fontWeight: FontWeight.bold,
+                    fontFamily: 'Cairo')),
             const SizedBox(height: 8),
-            ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: LinearProgressIndicator(
-                    value: progressPercentage,
-                    minHeight: 8,
-                    backgroundColor:
-                        isDarkMode ? Colors.white12 : Colors.grey.shade200,
-                    valueColor: AlwaysStoppedAnimation<Color>(progressColor))),
+            Container(
+              height: 9,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: isDarkMode ? Colors.white12 : Colors.grey.shade200,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: FractionallySizedBox(
+                alignment: Alignment.centerRight,
+                widthFactor: progressPercentage,
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        progressColor,
+                        isCompleted ? goldColor : const Color(0xff14b8a6),
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
             const SizedBox(height: 12),
             Container(
               width: double.infinity,
               padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                  color: progressColor.withOpacity(isDarkMode ? 0.09 : 0.05),
+                  gradient: LinearGradient(
+                    colors: [
+                      progressColor.withOpacity(isDarkMode ? 0.12 : 0.06),
+                      goldColor.withOpacity(isDarkMode ? 0.08 : 0.05),
+                    ],
+                  ),
                   borderRadius: BorderRadius.circular(13),
                   border: Border.all(
-                      color:
-                          progressColor.withOpacity(isDarkMode ? 0.24 : 0.14))),
+                      color: goldColor.withOpacity(isDarkMode ? 0.28 : 0.22))),
               child: Row(
                 children: [
                   Icon(Icons.favorite_rounded,
