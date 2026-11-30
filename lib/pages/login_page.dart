@@ -155,6 +155,7 @@ class _LoginPageState extends State<LoginPage>
     if (serialValue.isNotEmpty) {
       await prefs.setString('saved_student_serial', serialValue);
     }
+    await prefs.setString('saved_student_doc_id', studentDoc.id);
 
     final bool hasSeenOnboarding = prefs.getBool('has_seen_onboarding') ?? false;
 
@@ -274,6 +275,8 @@ class _LoginPageState extends State<LoginPage>
             await _getStudentForActiveCycle(savedSerial);
 
         if (targetStudent != null && mounted) {
+          await prefs.setString('saved_student_doc_id', targetStudent.id);
+          if (!mounted) return;
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(
@@ -285,6 +288,7 @@ class _LoginPageState extends State<LoginPage>
           return;
         } else {
           await prefs.remove('saved_student_serial');
+          await prefs.remove('saved_student_doc_id');
         }
       } catch (e) {
         debugPrint("Error during auto login sync: $e");

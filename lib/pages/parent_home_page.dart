@@ -21,6 +21,8 @@ import 'parent_chat_tab.dart';
 
 class ParentHomePage extends StatefulWidget {
   final DocumentSnapshot student;
+  final int? initialTabIndex;
+  final String? initialActivityId;
   final String? initialChatId;
   final String? initialTargetId;
   final bool? initialIsSupervisor;
@@ -29,6 +31,8 @@ class ParentHomePage extends StatefulWidget {
   const ParentHomePage({
     super.key,
     required this.student,
+    this.initialTabIndex,
+    this.initialActivityId,
     this.initialChatId,
     this.initialTargetId,
     this.initialIsSupervisor,
@@ -60,10 +64,11 @@ class _ParentHomePageState extends State<ParentHomePage>
   bool _isLoading = true;
   DocumentSnapshot? _activeStudentDoc;
 
-  // 🎯 بيانات توجيه الإشعار إلى المحادثة المحددة
+  // 🎯 بيانات توجيه الإشعار إلى التبويب / المحادثة / النشاط المحدد
   String? _pendingChatId;
   String? _pendingTargetId;
   bool? _pendingIsSupervisor;
+  String? _highlightedActivityId;
   int _chatOpenNonce = 0;
   StreamSubscription<RemoteMessage>? _fcmOpenedSub;
 
@@ -77,8 +82,15 @@ class _ParentHomePageState extends State<ParentHomePage>
     _pendingTargetId = widget.initialTargetId ?? ChatLaunchRouter.pendingTargetId;
     _pendingIsSupervisor =
         widget.initialIsSupervisor ?? ChatLaunchRouter.pendingIsSupervisor;
+    _highlightedActivityId =
+        widget.initialActivityId ?? ChatLaunchRouter.pendingActivityId;
 
-    if (widget.openChatOnStart ||
+    final int? routerTab = widget.initialTabIndex ?? ChatLaunchRouter.pendingTabIndex;
+
+    if (routerTab != null && routerTab >= 0 && routerTab <= 4) {
+      _currentTabIndex = routerTab;
+      ChatLaunchRouter.consume();
+    } else if (widget.openChatOnStart ||
         ChatLaunchRouter.openChatTab ||
         (_pendingChatId != null && _pendingChatId!.isNotEmpty) ||
         (_pendingTargetId != null && _pendingTargetId!.isNotEmpty)) {
@@ -95,7 +107,7 @@ class _ParentHomePageState extends State<ParentHomePage>
       provisional: false,
     );
 
-    ChatLaunchRouter.triggerNonce.addListener(_onRouterChatTrigger);
+    ChatLaunchRouter.triggerNonce.addListener(_onRouterNotificationTrigger);
 
     _bgController = AnimationController(
         vsync: this, duration: const Duration(seconds: 4))
@@ -111,22 +123,43 @@ class _ParentHomePageState extends State<ParentHomePage>
     });
   }
 
-  void _onRouterChatTrigger() {
-    if (!ChatLaunchRouter.openChatTab) return;
+  void _onRouterNotificationTrigger() {
+    final int? targetTab = ChatLaunchRouter.pendingTabIndex;
     final cId = ChatLaunchRouter.pendingChatId;
     final tId = ChatLaunchRouter.pendingTargetId;
     final isSup = ChatLaunchRouter.pendingIsSupervisor;
+    final actId = ChatLaunchRouter.pendingActivityId;
+    final isChat = ChatLaunchRouter.openChatTab || targetTab == 4;
+
     ChatLaunchRouter.consume();
-    _navigateToChatConversation(
-      chatId: cId,
-      targetId: tId,
-      isSupervisor: isSup,
-    );
+
+    if (isChat) {
+      _navigateToChatConversation(
+        chatId: cId,
+        targetId: tId,
+        isSupervisor: isSup,
+      );
+    } else if (targetTab != null && targetTab >= 0 && targetTab <= 4) {
+      if (!mounted) return;
+      setState(() {
+        if (actId != null && actId.isNotEmpty) {
+          _highlightedActivityId = actId;
+        }
+        _currentTabIndex = targetTab;
+      });
+      if (_pageController.hasClients) {
+        _pageController.animateToPage(
+          targetTab,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
   }
 
   @override
   void dispose() {
-    ChatLaunchRouter.triggerNonce.removeListener(_onRouterChatTrigger);
+    ChatLaunchRouter.triggerNonce.removeListener(_onRouterNotificationTrigger);
     _fcmOpenedSub?.cancel();
     _pageController.dispose();
     _bgController.dispose();
@@ -219,10 +252,10 @@ class _ParentHomePageState extends State<ParentHomePage>
         setState(() {
           _isLoading = false;
         });
-        if (_currentTabIndex == 4) {
+        if (_currentTabIndex != 0) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (_pageController.hasClients) {
-              _pageController.jumpToPage(4);
+              _pageController.jumpToPage(_currentTabIndex);
             }
           });
         }
@@ -937,7 +970,8 @@ class _ParentHomePageState extends State<ParentHomePage>
                         isCompletedStudent: isCompletedStudent,
                         isDarkMode: isDarkMode),
                     ParentActivitiesPage(
-                        studentId: studentId, studentName: studentName),
+                        studentId: studentId,
+                      studentName: studentName),
                     HonorBoardTab(
                         allWinners: allWinners,
                         studentImagesCache: studentImagesCache,
@@ -1263,6 +1297,8 @@ class _ParentHomePageState extends State<ParentHomePage>
                         final SharedPreferences prefs =
                             await SharedPreferences.getInstance();
                         await prefs.setString('saved_student_serial', serial);
+                        await prefs.setString(
+                            'saved_student_doc_id', siblingDoc.id);
 
                         if (mounted) {
                           Navigator.pushReplacement(
@@ -1409,6 +1445,7 @@ class _ParentHomePageState extends State<ParentHomePage>
                 final SharedPreferences prefs =
                     await SharedPreferences.getInstance();
                 await prefs.remove('saved_student_serial');
+                await prefs.remove('saved_student_doc_id');
                 if (context.mounted) {
                   Navigator.pushReplacement(
                       context,

@@ -19,37 +19,87 @@ final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
     FlutterLocalNotificationsPlugin();
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
-/// 🎯 مخزن مشترك لتوجيه الإشعارات نحو المحادثة حتى لو كان التطبيق مغلقاً بالكامل
+/// 🎯 موجه الإشعارات الشامل (المحادثات + السجل اليومي للجلسات + الأنشطة والرحلات + لوحة الشرف)
 class ChatLaunchRouter {
+  static int? pendingTabIndex; // 1: السجل | 2: الأنشطة | 3: التميز | 4: تواصل
   static String? pendingChatId;
   static String? pendingTargetId;
   static bool? pendingIsSupervisor;
+  static String? pendingActivityId;
   static bool openChatTab = false;
 
   static final ValueNotifier<int> triggerNonce = ValueNotifier<int>(0);
 
   static void setFromMap(Map<String, dynamic> data, {bool notify = true}) {
-    final type = (data['type'] ?? '').toString().toLowerCase();
-    final tab = (data['tab'] ?? '').toString().toLowerCase();
+    final type = (data['type'] ?? '').toString().toLowerCase().trim();
+    final tab = (data['tab'] ?? '').toString().toLowerCase().trim();
     final chatId = (data['chatId'] ?? '').toString().trim();
     final senderId =
         (data['senderId'] ?? data['targetId'] ?? '').toString().trim();
+    final activityId = (data['activityId'] ?? '').toString().trim();
 
-    if (type == 'chat' ||
+    bool matched = false;
+
+    // 1️⃣ إشعارات الجلسات اليومية والحفظ والحضور والغياب -> تبويب السجل (1)
+    if (type.contains('session') ||
+        type.contains('daily') ||
+        type.contains('memoriz') ||
+        type.contains('recit') ||
+        type.contains('review') ||
+        type.contains('attend') ||
+        type.contains('absen') ||
+        type == 'log' ||
+        tab == 'log' ||
+        tab == 'sessions' ||
+        tab == 'daily_log') {
+      pendingTabIndex = 1;
+      openChatTab = false;
+      matched = true;
+    }
+    // 2️⃣ إشعارات الرحلات والأنشطة -> تبويب الأنشطة (2)
+    else if (type.contains('activit') ||
+        type.contains('trip') ||
+        type.contains('event') ||
+        activityId.isNotEmpty ||
+        tab == 'activities' ||
+        tab == 'activity') {
+      pendingTabIndex = 2;
+      pendingActivityId = activityId.isNotEmpty ? activityId : null;
+      openChatTab = false;
+      matched = true;
+    }
+    // 3️⃣ إشعارات لوحة الشرف ونجوم الحلقات -> تبويب التميز (3)
+    else if (type.contains('honor') ||
+        type.contains('star') ||
+        type.contains('knight') ||
+        type.contains('winner') ||
+        type.contains('excel') ||
+        type.contains('award') ||
+        tab == 'honor' ||
+        tab == 'honor_board' ||
+        tab == 'stars') {
+      pendingTabIndex = 3;
+      openChatTab = false;
+      matched = true;
+    }
+    // 4️⃣ إشعارات المحادثات والرسائل -> تبويب تواصل (4)
+    else if (type == 'chat' ||
         type == 'message' ||
         tab == 'chat' ||
         chatId.isNotEmpty ||
         senderId.isNotEmpty) {
+      pendingTabIndex = 4;
       openChatTab = true;
       pendingChatId = chatId.isNotEmpty ? chatId : null;
       pendingTargetId = senderId.isNotEmpty ? senderId : null;
       pendingIsSupervisor = data['isSupervisor'] == true ||
           data['isSupervisor']?.toString() == 'true' ||
           (data['senderType']?.toString().toLowerCase() == 'supervisor');
+      matched = true;
+    }
 
-      if (notify) {
-        triggerNonce.value++;
-      }
+    if (matched && notify) {
+      triggerNonce.value++;
     }
   }
 
@@ -62,8 +112,18 @@ class ChatLaunchRouter {
         return;
       }
     } catch (_) {
-      // في حال كان الـ payload نصاً عادياً مثل chatId أو 'chat'
-      if (payload.contains('chat') || payload.contains('message')) {
+      final p = payload.toLowerCase();
+      if (p.contains('session') || p.contains('daily') || p.contains('log')) {
+        pendingTabIndex = 1;
+        if (notify) triggerNonce.value++;
+      } else if (p.contains('activit') || p.contains('trip')) {
+        pendingTabIndex = 2;
+        if (notify) triggerNonce.value++;
+      } else if (p.contains('honor') || p.contains('star') || p.contains('knight')) {
+        pendingTabIndex = 3;
+        if (notify) triggerNonce.value++;
+      } else if (p.contains('chat') || p.contains('message')) {
+        pendingTabIndex = 4;
         openChatTab = true;
         if (notify) triggerNonce.value++;
       }
@@ -71,10 +131,12 @@ class ChatLaunchRouter {
   }
 
   static void consume() {
+    pendingTabIndex = null;
     openChatTab = false;
     pendingChatId = null;
     pendingTargetId = null;
     pendingIsSupervisor = null;
+    pendingActivityId = null;
   }
 }
 
@@ -118,6 +180,21 @@ void main() async {
     debugPrint("خطأ في تهيئة الفايربيز أو الكاش: $e");
   }
 
+  // ⚡ قراءة البيانات المحفوظة محلياً قبل تشغيل الواجهة لضمان الدخول الفوري بدون شاشة تحميل
+  final SharedPreferences prefs = await SharedPreferences.getInstance();
+  final String? savedSerial = prefs.getString('saved_student_serial');
+  final String? savedDocId = prefs.getString('saved_student_doc_id');
+  final bool hasSeenOnboarding = prefs.getBool('has_seen_onboarding') ?? false;
+
+  DocumentSnapshot? instantCachedStudent;
+  if (savedSerial != null && savedSerial.isNotEmpty) {
+    instantCachedStudent = await _resolveStudentFast(
+      savedSerial: savedSerial,
+      savedDocId: savedDocId,
+      prefs: prefs,
+    );
+  }
+
   if (!kIsWeb) {
     try {
       FirebaseMessaging.onBackgroundMessage(
@@ -140,7 +217,6 @@ void main() async {
         },
       );
 
-      // 🔍 فحص إذا فُتح التطبيق من إشعار محلي وهو مغلق
       final NotificationAppLaunchDetails? launchDetails =
           await flutterLocalNotificationsPlugin
               .getNotificationAppLaunchDetails();
@@ -153,7 +229,6 @@ void main() async {
         );
       }
 
-      // 🔍 فحص إذا فُتح التطبيق من إشعار FCM وهو مغلق
       final RemoteMessage? initialMessage =
           await FirebaseMessaging.instance.getInitialMessage();
       if (initialMessage != null) {
@@ -174,13 +249,116 @@ void main() async {
   runApp(
     ChangeNotifierProvider(
       create: (_) => ThemeProvider(),
-      child: const MyApp(),
+      child: MyApp(
+        initialStudent: instantCachedStudent,
+        hasSeenOnboarding: hasSeenOnboarding,
+        hasSavedSerial: savedSerial != null && savedSerial.isNotEmpty,
+      ),
     ),
   );
 }
 
+Future<DocumentSnapshot?> _resolveStudentFast({
+  required String savedSerial,
+  required String? savedDocId,
+  required SharedPreferences prefs,
+}) async {
+  if (savedDocId != null && savedDocId.isNotEmpty) {
+    try {
+      final cachedDoc = await FirebaseFirestore.instance
+          .collection('students')
+          .doc(savedDocId)
+          .get(const GetOptions(source: Source.cache));
+      if (cachedDoc.exists) {
+        _refreshActiveStudentInBackground(savedSerial, prefs);
+        return cachedDoc;
+      }
+    } catch (_) {}
+  }
+
+  final int? serialAsInt = int.tryParse(savedSerial);
+  try {
+    final cachedQuery = await FirebaseFirestore.instance
+        .collection('students')
+        .where('serial', whereIn: [serialAsInt ?? savedSerial, savedSerial])
+        .get(const GetOptions(source: Source.cache));
+
+    if (cachedQuery.docs.isNotEmpty) {
+      final doc = cachedQuery.docs.last;
+      await prefs.setString('saved_student_doc_id', doc.id);
+      _refreshActiveStudentInBackground(savedSerial, prefs);
+      return doc;
+    }
+  } catch (_) {}
+
+  return await _fetchStudentFromServer(savedSerial, prefs);
+}
+
+Future<DocumentSnapshot?> _fetchStudentFromServer(
+  String savedSerial,
+  SharedPreferences prefs,
+) async {
+  try {
+    String? activeCycleId;
+    final cyclesSnap =
+        await FirebaseFirestore.instance.collection('cycles').get();
+    for (var doc in cyclesSnap.docs) {
+      final data = doc.data();
+      final bool isCurrentActive = data['active'] == true ||
+          data['isCurrent'] == true ||
+          data['isActive'] == true ||
+          data['status'] == 'active';
+      if (isCurrentActive) {
+        activeCycleId = doc.id;
+        break;
+      }
+    }
+
+    final int? serialAsInt = int.tryParse(savedSerial);
+    final studentSnap = await FirebaseFirestore.instance
+        .collection('students')
+        .where('serial', whereIn: [serialAsInt ?? savedSerial, savedSerial])
+        .get();
+
+    if (studentSnap.docs.isEmpty) return null;
+
+    DocumentSnapshot targetDoc = studentSnap.docs.last;
+    if (activeCycleId != null) {
+      for (var doc in studentSnap.docs) {
+        final data = doc.data();
+        if (data['cycleId']?.toString().trim() == activeCycleId) {
+          targetDoc = doc;
+          break;
+        }
+      }
+    }
+
+    await prefs.setString('saved_student_doc_id', targetDoc.id);
+    return targetDoc;
+  } catch (e) {
+    debugPrint("خطأ جلب بيانات الطالب من السيرفر: $e");
+    return null;
+  }
+}
+
+void _refreshActiveStudentInBackground(
+  String savedSerial,
+  SharedPreferences prefs,
+) {
+  _fetchStudentFromServer(savedSerial, prefs);
+}
+
 class MyApp extends StatefulWidget {
-  const MyApp({super.key});
+  final DocumentSnapshot? initialStudent;
+  final bool hasSeenOnboarding;
+  final bool hasSavedSerial;
+
+  const MyApp({
+    super.key,
+    this.initialStudent,
+    this.hasSeenOnboarding = false,
+    this.hasSavedSerial = false,
+  });
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -216,7 +394,6 @@ class _MyAppState extends State<MyApp> {
                 playSound: true,
               ),
             ),
-            // حفظ البيانات بصيغة JSON صالحة ليتم قراءتها عند الضغط
             payload: jsonEncode(message.data),
           );
         }
@@ -224,11 +401,37 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
+  Widget _buildInitialScreen() {
+    if (widget.initialStudent != null) {
+      final String? initChatId = ChatLaunchRouter.pendingChatId;
+      final String? initTargetId = ChatLaunchRouter.pendingTargetId;
+      final bool? initIsSup = ChatLaunchRouter.pendingIsSupervisor;
+      final String? initActId = ChatLaunchRouter.pendingActivityId;
+
+      if (widget.hasSeenOnboarding) {
+        return ParentHomePage(
+          student: widget.initialStudent!,
+          initialChatId: initChatId,
+          initialTargetId: initTargetId,
+          initialIsSupervisor: initIsSup,
+        );
+      } else {
+        return OnboardingPage(student: widget.initialStudent!);
+      }
+    }
+
+    if (widget.hasSavedSerial) {
+      return const AuthFallbackLoader();
+    }
+
+    return const LoginPage();
+  }
+
   @override
   Widget build(BuildContext context) {
     final themeProvider = Provider.of<ThemeProvider>(context);
     const Color primaryColor = Color(0xff425c75);
-    const Color accentGold = const Color(0xffd4af37);
+    const Color accentGold = Color(0xffd4af37);
 
     return MaterialApp(
       navigatorKey: navigatorKey,
@@ -283,119 +486,76 @@ class _MyAppState extends State<MyApp> {
           elevation: 0,
         ),
       ),
-      home: const AuthWrapper(),
+      home: _buildInitialScreen(),
     );
   }
 }
 
-class AuthWrapper extends StatelessWidget {
-  const AuthWrapper({super.key});
+class AuthFallbackLoader extends StatefulWidget {
+  const AuthFallbackLoader({super.key});
+
+  @override
+  State<AuthFallbackLoader> createState() => _AuthFallbackLoaderState();
+}
+
+class _AuthFallbackLoaderState extends State<AuthFallbackLoader> {
+  @override
+  void initState() {
+    super.initState();
+    _retryLoad();
+  }
+
+  Future<void> _retryLoad() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedSerial = prefs.getString('saved_student_serial') ?? '';
+    final hasSeenOnboarding = prefs.getBool('has_seen_onboarding') ?? false;
+
+    if (savedSerial.isEmpty) {
+      if (mounted) {
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (_) => const LoginPage()),
+        );
+      }
+      return;
+    }
+
+    final doc = await _fetchStudentFromServer(savedSerial, prefs);
+    if (!mounted) return;
+
+    if (doc != null) {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (_) => hasSeenOnboarding
+              ? ParentHomePage(
+                  student: doc,
+                  initialChatId: ChatLaunchRouter.pendingChatId,
+                  initialTargetId: ChatLaunchRouter.pendingTargetId,
+                  initialIsSupervisor: ChatLaunchRouter.pendingIsSupervisor,
+                )
+              : OnboardingPage(student: doc),
+        ),
+      );
+    } else {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => const LoginPage()),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final isDarkMode = Provider.of<ThemeProvider>(context).isDarkMode;
-    final bgColor =
-        isDarkMode ? const Color(0xff121212) : const Color(0xfff1f5f9);
-    final indicatorColor =
-        isDarkMode ? const Color(0xffd4af37) : const Color(0xff425c75);
-
-    return FutureBuilder<SharedPreferences>(
-      future: SharedPreferences.getInstance(),
-      builder: (context, snapshot) {
-        if (!snapshot.hasData) {
-          return Scaffold(
-            backgroundColor: bgColor,
-            body: Center(child: CircularProgressIndicator(color: indicatorColor)),
-          );
-        }
-
-        final prefs = snapshot.data!;
-        final String? savedSerial = prefs.getString('saved_student_serial');
-        final bool hasSeenOnboarding =
-            prefs.getBool('has_seen_onboarding') ?? false;
-
-        if (savedSerial == null || savedSerial.isEmpty) {
-          return const LoginPage();
-        }
-
-        int? serialAsInt = int.tryParse(savedSerial);
-
-        return FutureBuilder<QuerySnapshot>(
-          future: FirebaseFirestore.instance.collection('cycles').get(),
-          builder: (context, cycleSnapshot) {
-            if (!cycleSnapshot.hasData) {
-              return Scaffold(
-                backgroundColor: bgColor,
-                body: Center(
-                    child: CircularProgressIndicator(color: indicatorColor)),
-              );
-            }
-
-            String? activeCycleId;
-            if (cycleSnapshot.data!.docs.isNotEmpty) {
-              for (var doc in cycleSnapshot.data!.docs) {
-                var data = doc.data() as Map<String, dynamic>;
-                bool isCurrentActive = data['active'] == true ||
-                    data['isActive'] == true ||
-                    data['isClosed'] == false ||
-                    data['status'] == 'active';
-                if (isCurrentActive) {
-                  activeCycleId = doc.id;
-                  break;
-                }
-              }
-            }
-
-            return FutureBuilder<QuerySnapshot>(
-              future: FirebaseFirestore.instance
-                  .collection('students')
-                  .where('serial', isEqualTo: serialAsInt ?? savedSerial)
-                  .get(),
-              builder: (context, studentSnapshot) {
-                if (!studentSnapshot.hasData) {
-                  return Scaffold(
-                    backgroundColor: bgColor,
-                    body: Center(
-                        child:
-                            CircularProgressIndicator(color: indicatorColor)),
-                  );
-                }
-
-                if (studentSnapshot.data!.docs.isEmpty) {
-                  return const LoginPage();
-                }
-
-                var docs = studentSnapshot.data!.docs;
-                DocumentSnapshot targetStudentDoc = docs.first;
-
-                if (activeCycleId != null) {
-                  for (var doc in docs) {
-                    var data = doc.data() as Map<String, dynamic>;
-                    if (data['cycleId']?.toString() == activeCycleId) {
-                      targetStudentDoc = doc;
-                      break;
-                    }
-                  }
-                }
-
-                final String? initChatId = ChatLaunchRouter.pendingChatId;
-                final String? initTargetId = ChatLaunchRouter.pendingTargetId;
-                final bool? initIsSup = ChatLaunchRouter.pendingIsSupervisor;
-                if (hasSeenOnboarding) {
-                  return ParentHomePage(
-                    student: targetStudentDoc,
-                    initialChatId: initChatId,
-                    initialTargetId: initTargetId,
-                    initialIsSupervisor: initIsSup,
-                  );
-                } else {
-                  return OnboardingPage(student: targetStudentDoc);
-                }
-              },
-            );
-          },
-        );
-      },
+    return Scaffold(
+      backgroundColor:
+          isDarkMode ? const Color(0xff121212) : const Color(0xfff1f5f9),
+      body: Center(
+        child: CircularProgressIndicator(
+          color: isDarkMode ? const Color(0xffd4af37) : const Color(0xff425c75),
+        ),
+      ),
     );
   }
 }
