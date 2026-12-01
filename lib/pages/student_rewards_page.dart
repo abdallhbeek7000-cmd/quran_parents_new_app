@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'dart:math';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import '../services/notification_service.dart';
 
 class StudentRewardsPage extends StatefulWidget {
@@ -90,6 +94,17 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
       debugPrint("خطأ في تحديد الدورة الفعالة: $e");
     }
     return '';
+  }
+
+  // 🔔 صوت طنة واهتزاز احتفالي عند شحن النقاط
+  Future<void> _playRewardChime() async {
+    try {
+      await HapticFeedback.heavyImpact();
+      await SystemSound.play(SystemSoundType.click);
+      await Future.delayed(const Duration(milliseconds: 110));
+      await HapticFeedback.mediumImpact();
+      await SystemSound.play(SystemSoundType.alert);
+    } catch (_) {}
   }
 
   // 🔮 المحرك السحري لإشعار السائل الزجاجي من الأعلى
@@ -183,6 +198,352 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
     Future.delayed(const Duration(seconds: 3), () {
       if (overlayEntry.mounted) overlayEntry.remove();
     });
+  }
+
+  // 📷 فتح ماسح QR لمرة واحدة وإضافة النقاط فوراً
+  void _openQrVoucherScanner(
+    BuildContext context,
+    DocumentReference studentRef,
+    Map<String, dynamic> studentData,
+    bool isDark,
+  ) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => _QrVoucherScannerSheet(
+        primaryColor: primaryColor,
+        goldColor: goldColor,
+        isDark: isDark,
+        onCodeScanned: (rawCode) async {
+          Navigator.pop(sheetCtx);
+          await _redeemQrVoucherCode(
+            rawCode: rawCode,
+            studentRef: studentRef,
+            studentData: studentData,
+            isDark: isDark,
+          );
+        },
+      ),
+    );
+  }
+
+  // 🔒 معالجة واستهلاك كود الـ QR لمرة واحدة عبر Firestore Transaction
+  Future<void> _redeemQrVoucherCode({
+    required String rawCode,
+    required DocumentReference studentRef,
+    required Map<String, dynamic> studentData,
+    required bool isDark,
+  }) async {
+    final String code = rawCode.trim().toUpperCase();
+    if (code.isEmpty) return;
+
+    // مؤشر تحميل زجاجي
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => Center(
+        child: Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xff1e293b) : Colors.white,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: goldColor.withOpacity(0.5)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircularProgressIndicator(color: goldColor),
+              const SizedBox(height: 14),
+              Text(
+                "جاري التحقق من البطاقة...",
+                style: TextStyle(
+                  fontFamily: 'Cairo',
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                  color: isDark ? Colors.white : primaryColor,
+                  decoration: TextDecoration.none,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    try {
+      final String cycleId =
+          _activeCycleId.isNotEmpty ? _activeCycleId : await _fetchActiveCycle();
+      final String studentName = studentData['name']?.toString() ?? 'طالب';
+      final DocumentReference voucherRef =
+          FirebaseFirestore.instance.collection('qr_vouchers').doc(code);
+
+      int addedPoints = 0;
+      String reason = 'بطاقة نقاط QR ⚡';
+      bool isMystery = false;
+      String createdByAdminId = '';
+
+      await FirebaseFirestore.instance.runTransaction((transaction) async {
+        final DocumentSnapshot voucherSnap = await transaction.get(voucherRef);
+
+        if (!voucherSnap.exists || voucherSnap.data() == null) {
+          throw Exception('INVALID_CODE');
+        }
+
+        final Map<String, dynamic> vData =
+            voucherSnap.data() as Map<String, dynamic>;
+
+        if (vData['isUsed'] == true) {
+          throw Exception('ALREADY_USED');
+        }
+
+        createdByAdminId = vData['createdBy']?.toString().trim() ?? '';
+        isMystery = vData['isMystery'] == true;
+
+        if (isMystery) {
+          final int minPts = (vData['minPoints'] ?? 5).toInt();
+          final int maxPts = (vData['maxPoints'] ?? 50).toInt();
+          final int safeMin = minPts > 0 ? minPts : 1;
+          final int safeMax = maxPts >= safeMin ? maxPts : safeMin;
+          addedPoints =
+              safeMin + Random.secure().nextInt(safeMax - safeMin + 1);
+        } else {
+          addedPoints = (vData['points'] ?? 0).toInt();
+        }
+
+        if (addedPoints <= 0) {
+          throw Exception('INVALID_POINTS');
+        }
+
+        reason = (vData['reason']?.toString().trim().isNotEmpty == true)
+            ? vData['reason'].toString().trim()
+            : 'بطاقة نقاط QR ⚡';
+
+        final DocumentSnapshot freshStudentSnap =
+            await transaction.get(studentRef);
+        final int currentPts =
+            ((freshStudentSnap.data() as Map<String, dynamic>?)?['points'] ??
+                    0)
+                .toInt();
+
+        // 1. قفل البطاقة للأبد وتثبيت النقاط العشوائية واسم الطالب
+        transaction.update(voucherRef, {
+          'isUsed': true,
+          'points': addedPoints,
+          'usedByStudentId': studentRef.id,
+          'usedByStudentName': studentName,
+          'usedAt': FieldValue.serverTimestamp(),
+        });
+
+        // 2. إضافة النقاط لرصيد الطالب
+        transaction.update(studentRef, {
+          'points': currentPts + addedPoints,
+        });
+
+        // 3. تسجيل العملية في سجل نقاط الطالب
+        final DocumentReference historyRef =
+            FirebaseFirestore.instance.collection('points_history').doc();
+        transaction.set(historyRef, {
+          'studentId': studentRef.id,
+          'pointsAdded': addedPoints,
+          'reason': '$reason (بطاقة QR 🎟️)',
+          'voucherCode': code,
+          'cycleId': cycleId,
+          'timestamp': FieldValue.serverTimestamp(),
+        });
+      });
+
+      if (mounted) Navigator.pop(context); // إغلاق مؤشر التحميل
+
+      // 📲 إرسال إشعار فوري للمدير (منشئ البطاقة) والمشرف
+      final String supervisorId =
+          studentData['supervisorId']?.toString().trim() ?? '';
+      final Set<String> recipients = {};
+      if (createdByAdminId.isNotEmpty) recipients.add(createdByAdminId);
+      if (supervisorId.isNotEmpty) recipients.add(supervisorId);
+
+      for (final targetId in recipients) {
+        NotificationService.sendAndSaveNotification(
+          studentId: targetId,
+          title: isMystery
+              ? "🎁 كشف بطاقة مفاجأة QR!"
+              : "🎟️ استخدام بطاقة نقاط QR",
+          body:
+              "قام الطالب $studentName بمسح بطاقة وحصل على $addedPoints نقطة ($reason).",
+          type: "qr_voucher_redeemed",
+          context: context,
+        ).catchError((e) => debugPrint("فشل إرسال إشعار QR للمدير: $e"));
+      }
+
+      // 🔔 صوت الطنة + الاهتزاز
+      await _playRewardChime();
+
+      if (!mounted) return;
+      _showVoucherSuccessCelebration(
+        points: addedPoints,
+        reason: reason,
+        isMystery: isMystery,
+        isDark: isDark,
+      );
+    } catch (e) {
+      if (mounted) Navigator.pop(context); // إغلاق مؤشر التحميل
+
+      String errMsg = 'تعذر قراءة البطاقة، حاول مجدداً!';
+      final String errStr = e.toString();
+      if (errStr.contains('ALREADY_USED')) {
+        errMsg = 'عذراً! هذه البطاقة تم استخدامها مسبقاً ولم تعد صالحة ❌';
+      } else if (errStr.contains('INVALID_CODE')) {
+        errMsg = 'رمز البطاقة غير صحيح أو غير مسجل في النظام ⚠️';
+      }
+
+      HapticFeedback.vibrate();
+      _showTopPremiumToast(
+        message: errMsg,
+        icon: Icons.block_rounded,
+        statusColor: Colors.redAccent,
+        isDark: isDark,
+      );
+    }
+  }
+
+  // 🎉 نافذة احتفال زجاجية عند إضافة النقاط من الكود
+  void _showVoucherSuccessCelebration({
+    required int points,
+    required String reason,
+    required bool isMystery,
+    required bool isDark,
+  }) {
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 26),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(30),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0xff1e293b).withOpacity(0.94)
+                    : Colors.white.withOpacity(0.94),
+                borderRadius: BorderRadius.circular(30),
+                border: Border.all(color: goldColor, width: 1.8),
+                boxShadow: [
+                  BoxShadow(
+                    color: goldColor.withOpacity(0.28),
+                    blurRadius: 25,
+                    spreadRadius: 2,
+                  )
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TweenAnimationBuilder<double>(
+                    tween: Tween(begin: 0.4, end: 1.0),
+                    duration: const Duration(milliseconds: 550),
+                    curve: Curves.elasticOut,
+                    builder: (context, scale, child) {
+                      return Transform.scale(scale: scale, child: child);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.all(18),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: LinearGradient(
+                          colors: [goldColor, goldColor.withOpacity(0.7)],
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: goldColor.withOpacity(0.45),
+                            blurRadius: 16,
+                          )
+                        ],
+                      ),
+                      child: Icon(
+                        isMystery
+                            ? Icons.card_giftcard_rounded
+                            : Icons.stars_rounded,
+                        color: Colors.white,
+                        size: 40,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    isMystery
+                        ? '🎁 مفاجأة رائعة! مبروك يا بطل'
+                        : '🎉 تم شحن النقاط بنجاح!',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontFamily: 'Cairo',
+                      fontSize: 17,
+                      fontWeight: FontWeight.w900,
+                      color: isDark ? Colors.white : primaryColor,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: goldColor.withOpacity(0.16),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: goldColor.withOpacity(0.5)),
+                    ),
+                    child: Text(
+                      '+$points نقطة 💎',
+                      style: TextStyle(
+                        fontFamily: 'Cairo',
+                        fontSize: 24,
+                        fontWeight: FontWeight.w900,
+                        color: goldColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    reason,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontFamily: 'Cairo',
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white70 : Colors.grey.shade700,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: goldColor,
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(15),
+                        ),
+                      ),
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text(
+                        'الحمد لله 🌟',
+                        style: TextStyle(
+                          fontFamily: 'Cairo',
+                          fontWeight: FontWeight.w900,
+                          fontSize: 14,
+                          color: Colors.black,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   // 🪙 دالة استبدال المكافأة مع حفظ cycleId الفعال
@@ -411,6 +772,9 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
                 ? snapshot.data!.data() as Map<String, dynamic>
                 : widget.studentDoc.data() as Map<String, dynamic>;
 
+        final DocumentReference studentRef =
+            snapshot.data?.reference ?? widget.studentDoc.reference;
+
         int userPoints = (data['points'] ?? 0).toInt();
 
         return Scaffold(
@@ -438,6 +802,29 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
               ),
               onPressed: () => Navigator.pop(context),
             ),
+            actions: [
+              Padding(
+                padding: const EdgeInsets.only(left: 12),
+                child: IconButton(
+                  tooltip: 'امسح بطاقة نقاط QR',
+                  icon: Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: goldColor.withOpacity(0.2),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: goldColor.withOpacity(0.6)),
+                    ),
+                    child: Icon(
+                      Icons.qr_code_scanner_rounded,
+                      color: isDarkMode ? goldColor : primaryColor,
+                      size: 19,
+                    ),
+                  ),
+                  onPressed: () => _openQrVoucherScanner(
+                      context, studentRef, data, isDarkMode),
+                ),
+              ),
+            ],
           ),
           body: Stack(
             children: [
@@ -525,123 +912,158 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
                   children: [
                     const SizedBox(height: 8),
 
-                    // بطاقة الرصيد الزجاجية الفاخرة
+                    // بطاقة الرصيد الزجاجية الفاخرة + زر مسح بطاقة QR
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 20),
                       child: _buildLiquidGlassContainer(
                         isDarkMode: isDarkMode,
-                        padding: const EdgeInsets.all(20),
+                        padding: const EdgeInsets.all(18),
                         customColor: isDarkMode
                             ? goldColor.withOpacity(0.08)
                             : Colors.white.withOpacity(0.45),
                         customBorderColor:
                             goldColor.withOpacity(isDarkMode ? 0.45 : 0.6),
-                        child: Row(
+                        child: Column(
                           children: [
-                            Container(
-                              padding: const EdgeInsets.all(13),
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  colors: [
-                                    goldColor,
-                                    goldColor.withOpacity(0.7),
-                                  ],
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                ),
-                                shape: BoxShape.circle,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: goldColor.withOpacity(0.38),
-                                    blurRadius: 12,
-                                    spreadRadius: 1,
-                                  )
-                                ],
-                              ),
-                              child: const Icon(
-                                Icons.workspace_premium_rounded,
-                                color: Colors.white,
-                                size: 28,
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'رصيدك المتاح للاستبدال',
-                                    style: TextStyle(
-                                      fontFamily: 'Cairo',
-                                      color: isDarkMode
-                                          ? Colors.white70
-                                          : primaryColor.withOpacity(0.8),
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    data['name'] ?? 'اسم الطالب',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontFamily: 'Cairo',
-                                      color: isDarkMode
-                                          ? Colors.white
-                                          : primaryColor,
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w900,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
+                            Row(
                               children: [
-                                TweenAnimationBuilder<double>(
-                                  tween: Tween<double>(
-                                      begin: 0, end: userPoints.toDouble()),
-                                  duration: const Duration(milliseconds: 900),
-                                  curve: Curves.easeOutBack,
-                                  builder: (context, val, _) {
-                                    return Text(
-                                      val.toStringAsFixed(0),
+                                Container(
+                                  padding: const EdgeInsets.all(13),
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      colors: [
+                                        goldColor,
+                                        goldColor.withOpacity(0.7),
+                                      ],
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                    ),
+                                    shape: BoxShape.circle,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: goldColor.withOpacity(0.38),
+                                        blurRadius: 12,
+                                        spreadRadius: 1,
+                                      )
+                                    ],
+                                  ),
+                                  child: const Icon(
+                                    Icons.workspace_premium_rounded,
+                                    color: Colors.white,
+                                    size: 28,
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'رصيدك المتاح للاستبدال',
+                                        style: TextStyle(
+                                          fontFamily: 'Cairo',
+                                          color: isDarkMode
+                                              ? Colors.white70
+                                              : primaryColor.withOpacity(0.8),
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        data['name'] ?? 'اسم الطالب',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontFamily: 'Cairo',
+                                          color: isDarkMode
+                                              ? Colors.white
+                                              : primaryColor,
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w900,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    TweenAnimationBuilder<double>(
+                                      tween: Tween<double>(
+                                          begin: 0, end: userPoints.toDouble()),
+                                      duration:
+                                          const Duration(milliseconds: 900),
+                                      curve: Curves.easeOutBack,
+                                      builder: (context, val, _) {
+                                        return Text(
+                                          val.toStringAsFixed(0),
+                                          style: TextStyle(
+                                            fontFamily: 'Cairo',
+                                            color: goldColor,
+                                            fontSize: 34,
+                                            height: 1.0,
+                                            fontWeight: FontWeight.w900,
+                                            shadows: [
+                                              Shadow(
+                                                color:
+                                                    goldColor.withOpacity(0.35),
+                                                blurRadius: 10,
+                                              )
+                                            ],
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'نقطة',
                                       style: TextStyle(
                                         fontFamily: 'Cairo',
                                         color: goldColor,
-                                        fontSize: 34,
-                                        height: 1.0,
-                                        fontWeight: FontWeight.w900,
-                                        shadows: [
-                                          Shadow(
-                                            color: goldColor.withOpacity(0.35),
-                                            blurRadius: 10,
-                                          )
-                                        ],
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
                                       ),
-                                    );
-                                  },
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  'نقطة',
-                                  style: TextStyle(
-                                    fontFamily: 'Cairo',
-                                    color: goldColor,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                  ),
+                                    ),
+                                  ],
                                 ),
                               ],
+                            ),
+                            const SizedBox(height: 14),
+                            SizedBox(
+                              width: double.infinity,
+                              height: 40,
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: goldColor,
+                                  foregroundColor: Colors.black,
+                                  elevation: 0,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                                icon: const Icon(
+                                    Icons.qr_code_scanner_rounded,
+                                    size: 19),
+                                label: const Text(
+                                  'امسح بطاقة نقاط QR لإضافة رصيدك 📷',
+                                  style: TextStyle(
+                                    fontFamily: 'Cairo',
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                                onPressed: () => _openQrVoucherScanner(
+                                    context, studentRef, data, isDarkMode),
+                              ),
                             ),
                           ],
                         ),
                       ),
                     ),
 
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 12),
 
                     // شريط التبويبات الكبسولي الزجاجي
                     Padding(
@@ -723,8 +1145,7 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
                           _buildRewardsStoreTab(
                             isDarkMode,
                             userPoints,
-                            snapshot.data?.reference ??
-                                widget.studentDoc.reference,
+                            studentRef,
                           ),
                           _buildPointsHistoryTab(isDarkMode),
                         ],
@@ -1261,6 +1682,163 @@ class _StudentRewardsPageState extends State<StudentRewardsPage>
             ],
           ),
           child: child,
+        ),
+      ),
+    );
+  }
+}
+
+// =========================================================================
+// 📷 نافذة كاميرا مسح بطاقة النقاط (QR Scanner)
+// =========================================================================
+class _QrVoucherScannerSheet extends StatefulWidget {
+  final Color primaryColor;
+  final Color goldColor;
+  final bool isDark;
+  final Future<void> Function(String code) onCodeScanned;
+
+  const _QrVoucherScannerSheet({
+    required this.primaryColor,
+    required this.goldColor,
+    required this.isDark,
+    required this.onCodeScanned,
+  });
+
+  @override
+  State<_QrVoucherScannerSheet> createState() => _QrVoucherScannerSheetState();
+}
+
+class _QrVoucherScannerSheetState extends State<_QrVoucherScannerSheet> {
+  final MobileScannerController _scannerController = MobileScannerController(
+    detectionSpeed: DetectionSpeed.noDuplicates,
+  );
+  bool _hasDetected = false;
+  bool _torchOn = false;
+
+  @override
+  void dispose() {
+    _scannerController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(32)),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: Container(
+          height: MediaQuery.of(context).size.height * 0.72,
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: widget.isDark
+                ? const Color(0xff0f172a).withOpacity(0.95)
+                : Colors.white.withOpacity(0.95),
+            border: Border(
+              top: BorderSide(
+                color: widget.goldColor.withOpacity(0.55),
+                width: 1.8,
+              ),
+            ),
+          ),
+          child: Column(
+            children: [
+              Container(
+                width: 44,
+                height: 5,
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade400,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  IconButton(
+                    icon: Icon(
+                      _torchOn
+                          ? Icons.flash_on_rounded
+                          : Icons.flash_off_rounded,
+                      color: widget.goldColor,
+                    ),
+                    onPressed: () {
+                      _scannerController.toggleTorch();
+                      setState(() => _torchOn = !_torchOn);
+                    },
+                  ),
+                  Text(
+                    'وجّه الكاميرا نحو بطاقة النقاط 📷',
+                    style: TextStyle(
+                      fontFamily: 'Cairo',
+                      fontWeight: FontWeight.w900,
+                      fontSize: 15,
+                      color:
+                          widget.isDark ? Colors.white : widget.primaryColor,
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, color: Colors.grey),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(26),
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      MobileScanner(
+                        controller: _scannerController,
+                        onDetect: (capture) {
+                          if (_hasDetected) return;
+                          for (final barcode in capture.barcodes) {
+                            final String? raw = barcode.rawValue;
+                            if (raw != null && raw.trim().isNotEmpty) {
+                              _hasDetected = true;
+                              _scannerController.stop();
+                              widget.onCodeScanned(raw);
+                              break;
+                            }
+                          }
+                        },
+                      ),
+                      // إطار توجيه ذهبي أنيق في المنتصف
+                      Container(
+                        width: 230,
+                        height: 230,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
+                            color: widget.goldColor,
+                            width: 3,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: widget.goldColor.withOpacity(0.25),
+                              blurRadius: 20,
+                            )
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'كل بطاقة صالحة للاستخدام مرة واحدة فقط ✨',
+                style: TextStyle(
+                  fontFamily: 'Cairo',
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: widget.isDark ? Colors.white70 : Colors.grey.shade700,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
