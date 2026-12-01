@@ -87,14 +87,14 @@ class _ParentHomePageState extends State<ParentHomePage>
 
     final int? routerTab = widget.initialTabIndex ?? ChatLaunchRouter.pendingTabIndex;
 
-    if (routerTab != null && routerTab >= 0 && routerTab <= 4) {
-      _currentTabIndex = routerTab;
-      ChatLaunchRouter.consume();
-    } else if (widget.openChatOnStart ||
+    if (widget.openChatOnStart ||
         ChatLaunchRouter.openChatTab ||
         (_pendingChatId != null && _pendingChatId!.isNotEmpty) ||
         (_pendingTargetId != null && _pendingTargetId!.isNotEmpty)) {
       _currentTabIndex = 4;
+      ChatLaunchRouter.consume();
+    } else if (routerTab != null && routerTab >= 0 && routerTab <= 4) {
+      _currentTabIndex = routerTab;
       ChatLaunchRouter.consume();
     }
 
@@ -124,22 +124,23 @@ class _ParentHomePageState extends State<ParentHomePage>
   }
 
   void _onRouterNotificationTrigger() {
-    final int? targetTab = ChatLaunchRouter.pendingTabIndex;
-    final cId = ChatLaunchRouter.pendingChatId;
-    final tId = ChatLaunchRouter.pendingTargetId;
-    final isSup = ChatLaunchRouter.pendingIsSupervisor;
-    final actId = ChatLaunchRouter.pendingActivityId;
-    final isChat = ChatLaunchRouter.openChatTab || targetTab == 4;
-
-    ChatLaunchRouter.consume();
-
-    if (isChat) {
+    if (ChatLaunchRouter.openChatTab) {
+      final cId = ChatLaunchRouter.pendingChatId;
+      final tId = ChatLaunchRouter.pendingTargetId;
+      final isSup = ChatLaunchRouter.pendingIsSupervisor;
+      ChatLaunchRouter.consume();
       _navigateToChatConversation(
         chatId: cId,
         targetId: tId,
         isSupervisor: isSup,
       );
-    } else if (targetTab != null && targetTab >= 0 && targetTab <= 4) {
+      return;
+    }
+
+    final int? targetTab = ChatLaunchRouter.pendingTabIndex;
+    final actId = ChatLaunchRouter.pendingActivityId;
+    if (targetTab != null && targetTab >= 0 && targetTab <= 4) {
+      ChatLaunchRouter.consume();
       if (!mounted) return;
       setState(() {
         if (actId != null && actId.isNotEmpty) {
@@ -971,7 +972,7 @@ class _ParentHomePageState extends State<ParentHomePage>
                         isDarkMode: isDarkMode),
                     ParentActivitiesPage(
                         studentId: studentId,
-                      studentName: studentName),
+                        studentName: studentName),
                     HonorBoardTab(
                         allWinners: allWinners,
                         studentImagesCache: studentImagesCache,

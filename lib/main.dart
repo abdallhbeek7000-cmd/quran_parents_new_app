@@ -30,30 +30,37 @@ class ChatLaunchRouter {
 
   static final ValueNotifier<int> triggerNonce = ValueNotifier<int>(0);
 
-  static void setFromMap(Map<String, dynamic> data, {bool notify = true}) {
+  static void setFromMap(
+    Map<String, dynamic> data, {
+    String? title,
+    String? body,
+    bool notify = true,
+  }) {
     final type = (data['type'] ?? '').toString().toLowerCase().trim();
     final tab = (data['tab'] ?? '').toString().toLowerCase().trim();
     final chatId = (data['chatId'] ?? '').toString().trim();
     final senderId =
         (data['senderId'] ?? data['targetId'] ?? '').toString().trim();
     final activityId = (data['activityId'] ?? '').toString().trim();
+    final combinedText =
+        '${title ?? data['title'] ?? ''} ${body ?? data['body'] ?? ''}'
+            .toLowerCase();
 
     bool matched = false;
 
-    // 1️⃣ إشعارات الجلسات اليومية والحفظ والحضور والغياب -> تبويب السجل (1)
-    if (type.contains('session') ||
-        type.contains('daily') ||
-        type.contains('memoriz') ||
-        type.contains('recit') ||
-        type.contains('review') ||
-        type.contains('attend') ||
-        type.contains('absen') ||
-        type == 'log' ||
-        tab == 'log' ||
-        tab == 'sessions' ||
-        tab == 'daily_log') {
-      pendingTabIndex = 1;
-      openChatTab = false;
+    // 1️⃣ إشعارات المحادثات والرسائل -> تبويب تواصل (4) (بدون أي تغيير)
+    if (type == 'chat' ||
+        type == 'message' ||
+        tab == 'chat' ||
+        chatId.isNotEmpty ||
+        senderId.isNotEmpty) {
+      pendingTabIndex = 4;
+      openChatTab = true;
+      pendingChatId = chatId.isNotEmpty ? chatId : null;
+      pendingTargetId = senderId.isNotEmpty ? senderId : null;
+      pendingIsSupervisor = data['isSupervisor'] == true ||
+          data['isSupervisor']?.toString() == 'true' ||
+          (data['senderType']?.toString().toLowerCase() == 'supervisor');
       matched = true;
     }
     // 2️⃣ إشعارات الرحلات والأنشطة -> تبويب الأنشطة (2)
@@ -82,19 +89,30 @@ class ChatLaunchRouter {
       openChatTab = false;
       matched = true;
     }
-    // 4️⃣ إشعارات المحادثات والرسائل -> تبويب تواصل (4)
-    else if (type == 'chat' ||
-        type == 'message' ||
-        tab == 'chat' ||
-        chatId.isNotEmpty ||
-        senderId.isNotEmpty) {
-      pendingTabIndex = 4;
-      openChatTab = true;
-      pendingChatId = chatId.isNotEmpty ? chatId : null;
-      pendingTargetId = senderId.isNotEmpty ? senderId : null;
-      pendingIsSupervisor = data['isSupervisor'] == true ||
-          data['isSupervisor']?.toString() == 'true' ||
-          (data['senderType']?.toString().toLowerCase() == 'supervisor');
+    // 4️⃣ إشعارات الجلسات اليومية والحفظ والمراجعة والحضور والغياب والسبر -> تبويب السجل (1)
+    else if (type == 'absent' ||
+        type == 'exam' ||
+        type == 'regular' ||
+        type.contains('session') ||
+        type.contains('daily') ||
+        type.contains('memoriz') ||
+        type.contains('recit') ||
+        type.contains('review') ||
+        type.contains('attend') ||
+        type.contains('absen') ||
+        type == 'log' ||
+        tab == 'log' ||
+        tab == 'sessions' ||
+        tab == 'daily_log' ||
+        combinedText.contains('جلسة') ||
+        combinedText.contains('تسميع') ||
+        combinedText.contains('مراجعة') ||
+        combinedText.contains('غياب') ||
+        combinedText.contains('حضور') ||
+        combinedText.contains('سبر') ||
+        combinedText.contains('حفظ')) {
+      pendingTabIndex = 1;
+      openChatTab = false;
       matched = true;
     }
 
@@ -113,8 +131,9 @@ class ChatLaunchRouter {
       }
     } catch (_) {
       final p = payload.toLowerCase();
-      if (p.contains('session') || p.contains('daily') || p.contains('log')) {
-        pendingTabIndex = 1;
+      if (p.contains('chat') || p.contains('message')) {
+        pendingTabIndex = 4;
+        openChatTab = true;
         if (notify) triggerNonce.value++;
       } else if (p.contains('activit') || p.contains('trip')) {
         pendingTabIndex = 2;
@@ -122,9 +141,16 @@ class ChatLaunchRouter {
       } else if (p.contains('honor') || p.contains('star') || p.contains('knight')) {
         pendingTabIndex = 3;
         if (notify) triggerNonce.value++;
-      } else if (p.contains('chat') || p.contains('message')) {
-        pendingTabIndex = 4;
-        openChatTab = true;
+      } else if (p.contains('session') ||
+          p.contains('daily') ||
+          p.contains('log') ||
+          p.contains('absent') ||
+          p.contains('exam') ||
+          p.contains('regular') ||
+          p.contains('جلسة') ||
+          p.contains('تسميع') ||
+          p.contains('غياب')) {
+        pendingTabIndex = 1;
         if (notify) triggerNonce.value++;
       }
     }
@@ -232,7 +258,12 @@ void main() async {
       final RemoteMessage? initialMessage =
           await FirebaseMessaging.instance.getInitialMessage();
       if (initialMessage != null) {
-        ChatLaunchRouter.setFromMap(initialMessage.data, notify: false);
+        ChatLaunchRouter.setFromMap(
+          initialMessage.data,
+          title: initialMessage.notification?.title,
+          body: initialMessage.notification?.body,
+          notify: false,
+        );
       }
 
       await FirebaseMessaging.instance
@@ -371,7 +402,12 @@ class _MyAppState extends State<MyApp> {
 
     if (!kIsWeb) {
       FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
-        ChatLaunchRouter.setFromMap(message.data, notify: true);
+        ChatLaunchRouter.setFromMap(
+          message.data,
+          title: message.notification?.title,
+          body: message.notification?.body,
+          notify: true,
+        );
       });
 
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
@@ -379,6 +415,12 @@ class _MyAppState extends State<MyApp> {
         AndroidNotification? android = message.notification?.android;
 
         if (notification != null && android != null) {
+          final Map<String, dynamic> mergedPayload = {
+            ...message.data,
+            if (notification.title != null) 'title': notification.title,
+            if (notification.body != null) 'body': notification.body,
+          };
+
           flutterLocalNotificationsPlugin.show(
             notification.hashCode,
             notification.title,
@@ -394,7 +436,7 @@ class _MyAppState extends State<MyApp> {
                 playSound: true,
               ),
             ),
-            payload: jsonEncode(message.data),
+            payload: jsonEncode(mergedPayload),
           );
         }
       });
@@ -406,7 +448,6 @@ class _MyAppState extends State<MyApp> {
       final String? initChatId = ChatLaunchRouter.pendingChatId;
       final String? initTargetId = ChatLaunchRouter.pendingTargetId;
       final bool? initIsSup = ChatLaunchRouter.pendingIsSupervisor;
-      final String? initActId = ChatLaunchRouter.pendingActivityId;
 
       if (widget.hasSeenOnboarding) {
         return ParentHomePage(

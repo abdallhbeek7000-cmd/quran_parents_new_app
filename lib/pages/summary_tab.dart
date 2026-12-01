@@ -65,6 +65,7 @@ class SummaryTab extends StatelessWidget {
           var data = doc.data();
           if (data['active'] == true ||
               data['isActive'] == true ||
+              data['isCurrent'] == true ||
               data['isClosed'] == false) {
             return {
               'id': doc.id,
@@ -77,6 +78,16 @@ class SummaryTab extends StatelessWidget {
       debugPrint("خطأ في جلب الدورة الفعالة للملخص: $e");
     }
     return null;
+  }
+
+  String _resolveCycleName(Map<String, dynamic>? cycleData) {
+    final rawName = cycleData?['name'] ??
+        cycleData?['title'] ??
+        cycleData?['cycleName'] ??
+        studentData['cycleName'] ??
+        studentData['cycleTitle'] ??
+        '';
+    return rawName.toString().trim();
   }
 
   String? _normalizeDayName(String raw) {
@@ -170,6 +181,37 @@ class SummaryTab extends StatelessWidget {
         .toList();
   }
 
+  /// التحقق إذا كانت الجلسة مسجلة كعطلة رسمية/خاصة وليست غياباً
+  bool _isHolidaySession(Map<String, dynamic> sData) {
+    if (sData['isHoliday'] == true || sData['holiday'] == true) return true;
+    final status = (sData['status'] ?? sData['type'] ?? '').toString().trim();
+    final reason =
+        (sData['absenceReason'] ?? sData['reason'] ?? sData['notes'] ?? '')
+            .toString()
+            .trim();
+    if (status == 'holiday' ||
+        status == 'عطلة' ||
+        reason == 'عطلة' ||
+        reason == 'عطلة رسمية') {
+      return true;
+    }
+    return false;
+  }
+
+  int _countHolidays() {
+    if (!sessionSnapshot.hasData || sessionSnapshot.data!.docs.isEmpty) {
+      return 0;
+    }
+    int count = 0;
+    for (final doc in sessionSnapshot.data!.docs) {
+      final sData = doc.data() as Map<String, dynamic>? ?? {};
+      if (_isHolidaySession(sData)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<Map<String, dynamic>?>(
@@ -178,6 +220,7 @@ class SummaryTab extends StatelessWidget {
         String? activeCycleId = cycleSnap.data?['id']?.toString();
         Map<String, dynamic>? activeCycleData =
             cycleSnap.data?['data'] as Map<String, dynamic>?;
+        final String activeCycleName = _resolveCycleName(activeCycleData);
 
         final Map<String, String> dayPeriodMap =
             _resolveDayPeriodMap(activeCycleData);
@@ -192,7 +235,8 @@ class SummaryTab extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               _buildDailyInspiration(),
-              _buildDigitalGlassID(studentData, activeCycleId),
+              _buildDigitalGlassID(
+                  studentData, activeCycleId, activeCycleName),
               _buildScheduleAndPeriodShowcase(dayPeriodMap, groupedPeriods),
               _buildStudentPointsWallet(context, activeCycleId),
               _buildQuranProgressSection(activeCycleId),
@@ -424,7 +468,7 @@ class SummaryTab extends StatelessWidget {
                     final int idx = entry.key;
                     final String period = entry.value['period'] as String;
                     final Iterable<String> daysInGroup =
-                      entry.value['days'] as Iterable<String>;
+                        entry.value['days'] as Iterable<String>;
                     final bool isLast = idx == groupedPeriods.length - 1;
 
                     IconData periodIcon = Icons.wb_twilight_rounded;
@@ -626,7 +670,7 @@ class SummaryTab extends StatelessWidget {
   }
 
   Widget _buildDigitalGlassID(
-      Map<String, dynamic> data, String? activeCycleId) {
+      Map<String, dynamic> data, String? activeCycleId, String cycleName) {
     String studentName = data['name'] ?? 'اسم الطالب';
     var exactSerial = data['serial'];
     String serialNumStr = exactSerial?.toString() ?? '---';
@@ -687,23 +731,60 @@ class SummaryTab extends StatelessWidget {
               children: [
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Row(
-                      children: [
-                        Icon(Icons.menu_book_rounded,
-                            color: isDarkMode ? goldColor : primaryColor,
-                            size: 19),
-                        const SizedBox(width: 8),
-                        Text("معهد الشيخ سعيد العبدالله",
-                            style: TextStyle(
-                                fontFamily: 'Cairo',
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: isDarkMode
-                                    ? Colors.white70
-                                    : Colors.grey.shade700)),
-                      ],
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(
+                              color: goldColor.withOpacity(0.15),
+                              borderRadius: BorderRadius.circular(9),
+                            ),
+                            child: Icon(Icons.mosque_rounded,
+                                color: isDarkMode ? goldColor : primaryColor,
+                                size: 17),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  "معهد الشيخ سعيد العبدالله",
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: 'Cairo',
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: isDarkMode
+                                        ? Colors.white70
+                                        : Colors.grey.shade700,
+                                  ),
+                                ),
+                                if (cycleName.isNotEmpty)
+                                  Text(
+                                    cycleName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: 'Cairo',
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: isDarkMode
+                                          ? goldColor
+                                          : primaryColor,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
+                    const SizedBox(width: 8),
                     Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 9, vertical: 4),
@@ -1013,8 +1094,12 @@ class SummaryTab extends StatelessWidget {
   }
 
   Widget _buildParentStatsDashboard() {
-    double attendanceRate = total > 0 ? (present / total) : 0.0;
-    double excellentRate = present > 0 ? (excellent / present) : 0.0;
+    final int holidayCount = _countHolidays();
+    final int activeTotalSessions = (total - holidayCount).clamp(0, total);
+    final double attendanceRate =
+        activeTotalSessions > 0 ? (present / activeTotalSessions) : 0.0;
+    final Color holidayColor =
+        isDarkMode ? const Color(0xff38bdf8) : const Color(0xff0284c7);
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -1066,7 +1151,7 @@ class SummaryTab extends StatelessWidget {
                                     color: isDarkMode
                                         ? Colors.white
                                         : Colors.black87)),
-                            Text("$present من أصل $total جلسة",
+                            Text("$present من أصل $activeTotalSessions جلسة",
                                 style: TextStyle(
                                     fontSize: 11,
                                     color: isDarkMode
@@ -1085,33 +1170,29 @@ class SummaryTab extends StatelessWidget {
               Expanded(
                 child: _buildGlassContainer(
                   padding: const EdgeInsets.all(16),
+                  customColor: holidayColor.withOpacity(isDarkMode ? 0.11 : 0.06),
+                  customBorderColor: holidayColor.withOpacity(0.32),
                   child: Row(
                     children: [
-                      Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          SizedBox(
-                            width: 55,
-                            height: 55,
-                            child: CircularProgressIndicator(
-                                value: excellentRate,
-                                strokeWidth: 5,
-                                backgroundColor: isDarkMode
-                                    ? goldColor.withOpacity(0.12)
-                                    : const Color(0xfffef9e7),
-                                valueColor:
-                                    AlwaysStoppedAnimation<Color>(goldColor)),
-                          ),
-                          Icon(Icons.workspace_premium_rounded,
-                              size: 20, color: goldColor),
-                        ],
+                      Container(
+                        width: 55,
+                        height: 55,
+                        decoration: BoxDecoration(
+                          color: holidayColor.withOpacity(0.16),
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.beach_access_rounded,
+                          size: 26,
+                          color: holidayColor,
+                        ),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text("التميز والاتقان",
+                            Text("أيام العطل",
                                 style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.bold,
@@ -1119,7 +1200,10 @@ class SummaryTab extends StatelessWidget {
                                     color: isDarkMode
                                         ? Colors.white
                                         : Colors.black87)),
-                            Text("$excellent مرات متميزة",
+                            Text(
+                                holidayCount == 0
+                                    ? "لا توجد عطل"
+                                    : "$holidayCount ${holidayCount == 1 ? 'عطلة مسجلة' : 'عطل مسجلة'}",
                                 style: TextStyle(
                                     fontSize: 11,
                                     color: isDarkMode
