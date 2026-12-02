@@ -53,6 +53,7 @@ class _ParentChatTabState extends State<ParentChatTab>
   Stream<QuerySnapshot>? _peersStream;
   Stream<DocumentSnapshot>? _supervisorDocStream;
   Stream<DocumentSnapshot>? _supervisorChatStream;
+  Stream<QuerySnapshot>? _supervisorLatestMsgStream;
 
   // 🎯 تتبع أوقات آخر الرسائل لترتيب الزملاء حسب الأحدث
   final Map<String, int> _peerLastActivityMillis = {};
@@ -147,9 +148,14 @@ class _ParentChatTabState extends State<ParentChatTab>
           .collection('users')
           .doc(widget.supervisorId)
           .snapshots();
-      _supervisorChatStream = FirebaseFirestore.instance
+      final supChatDocRef = FirebaseFirestore.instance
           .collection('chats')
-          .doc('${widget.studentId}_${widget.supervisorId}')
+          .doc('${widget.studentId}_${widget.supervisorId}');
+      _supervisorChatStream = supChatDocRef.snapshots();
+      _supervisorLatestMsgStream = supChatDocRef
+          .collection('messages')
+          .orderBy('timestamp', descending: true)
+          .limit(1)
           .snapshots();
     }
   }
@@ -489,191 +495,242 @@ class _ParentChatTabState extends State<ParentChatTab>
               return StreamBuilder<DocumentSnapshot>(
                 stream: _supervisorChatStream,
                 builder: (context, chatSnap) {
-                  String lastMsg = 'اضغط لبدء المحادثة مع المشرف';
-                  String timeStr = '';
-                  int unread = 0;
+                  return StreamBuilder<QuerySnapshot>(
+                    stream: _supervisorLatestMsgStream,
+                    builder: (context, latestSnap) {
+                      String lastMsg = 'اضغط لبدء المحادثة مع المشرف';
+                      String timeStr = '';
+                      int unread = 0;
+                      bool isLastDeleted = false;
 
-                  if (chatSnap.hasData && chatSnap.data!.exists) {
-                    final cData =
-                        chatSnap.data!.data() as Map<String, dynamic>;
-                    final rawLast = (cData['lastMessage']?.toString() ?? '').trim();
-                    if (rawLast.isNotEmpty) {
-                      final prefix = _formatSenderPrefix(
-                        chatData: cData,
-                        fallbackOtherName: widget.supervisorName,
-                        isSupervisorChat: true,
-                      );
-                      lastMsg = '$prefix$rawLast';
-                    }
-                    timeStr =
-                        _formatListTime(cData['lastMessageTime'] as Timestamp?);
-                    unread = (cData['unreadByParent'] is num)
-                        ? (cData['unreadByParent'] as num).toInt()
-                        : 0;
-                  }
+                      bool actualLatestIsDeleted = false;
+                      if (latestSnap.hasData &&
+                          latestSnap.data!.docs.isNotEmpty) {
+                        final latestData = latestSnap.data!.docs.first.data()
+                            as Map<String, dynamic>;
+                        if (latestData['isDeleted'] == true) {
+                          actualLatestIsDeleted = true;
+                        }
+                      }
 
-                  return GestureDetector(
-                    onTap: () {
-                      setState(() {
-                        _activeTarget = _ChatTarget(
-                          chatId: supChatId,
-                          targetId: widget.supervisorId,
-                          targetName: widget.supervisorName,
-                          targetSubtitle: 'المشرف المتابع للحلقة',
-                          avatarUrl: supImg,
-                          isSupervisor: true,
-                        );
-                      });
-                    },
-                    child: _buildFastCard(
-                      padding: const EdgeInsets.all(14),
-                      borderColor: accentGold.withOpacity(0.72),
-                      gradientColors: isDark
-                          ? [
-                              accentGold.withOpacity(0.18),
-                              Colors.white.withOpacity(0.04),
-                            ]
-                          : [
-                              Colors.white.withOpacity(0.9),
-                              const Color(0xfffef9ec).withOpacity(0.8),
-                            ],
-                      child: Row(
-                        children: [
-                          Stack(
+                      if (chatSnap.hasData && chatSnap.data!.exists) {
+                        final cData =
+                            chatSnap.data!.data() as Map<String, dynamic>;
+                        final rawLast =
+                            (cData['lastMessage']?.toString() ?? '').trim();
+
+                        if (actualLatestIsDeleted) {
+                          isLastDeleted = true;
+                          final prefix = _formatSenderPrefix(
+                            chatData: cData,
+                            fallbackOtherName: widget.supervisorName,
+                            isSupervisorChat: true,
+                          );
+                          lastMsg = '${prefix}🚫 تم حذف هذه الرسالة';
+
+                          if (cData['lastMessageDeleted'] != true) {
+                            FirebaseFirestore.instance
+                                .collection('chats')
+                                .doc(supChatId)
+                                .set({
+                              'lastMessage': '🚫 تم حذف هذه الرسالة',
+                              'lastMessageDeleted': true,
+                            }, SetOptions(merge: true)).catchError((_) {});
+                          }
+                        } else {
+                          isLastDeleted = cData['lastMessageDeleted'] == true ||
+                              rawLast.contains('تم حذف هذه الرسالة');
+
+                          if (rawLast.isNotEmpty) {
+                            final prefix = _formatSenderPrefix(
+                              chatData: cData,
+                              fallbackOtherName: widget.supervisorName,
+                              isSupervisorChat: true,
+                            );
+                            lastMsg = '$prefix$rawLast';
+                          }
+                        }
+
+                        timeStr = _formatListTime(
+                            cData['lastMessageTime'] as Timestamp?);
+                        unread = (cData['unreadByParent'] is num)
+                            ? (cData['unreadByParent'] as num).toInt()
+                            : 0;
+                      }
+
+                      return GestureDetector(
+                        onTap: () {
+                          setState(() {
+                            _activeTarget = _ChatTarget(
+                              chatId: supChatId,
+                              targetId: widget.supervisorId,
+                              targetName: widget.supervisorName,
+                              targetSubtitle: 'المشرف المتابع للحلقة',
+                              avatarUrl: supImg,
+                              isSupervisor: true,
+                            );
+                          });
+                        },
+                        child: _buildFastCard(
+                          padding: const EdgeInsets.all(14),
+                          borderColor: accentGold.withOpacity(0.72),
+                          gradientColors: isDark
+                              ? [
+                                  accentGold.withOpacity(0.18),
+                                  Colors.white.withOpacity(0.04),
+                                ]
+                              : [
+                                  Colors.white.withOpacity(0.9),
+                                  const Color(0xfffef9ec).withOpacity(0.8),
+                                ],
+                          child: Row(
                             children: [
-                              Container(
-                                width: 54,
-                                height: 54,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  border:
-                                      Border.all(color: accentGold, width: 2),
-                                ),
-                                child: ClipOval(
-                                  child: supImg.isNotEmpty
-                                      ? CachedNetworkImage(
-                                          imageUrl: supImg,
-                                          fit: BoxFit.cover,
-                                          memCacheWidth: 120,
-                                          errorWidget: (_, __, ___) =>
-                                              _buildAvatarFallback(
-                                                  widget.supervisorName, true),
-                                        )
-                                      : _buildAvatarFallback(
-                                          widget.supervisorName, true),
-                                ),
-                              ),
-                              Positioned(
-                                bottom: 0,
-                                left: 0,
-                                child: Container(
-                                  padding: const EdgeInsets.all(3),
-                                  decoration: BoxDecoration(
-                                    color: accentGold,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                        color: isDark
-                                            ? const Color(0xff0f172a)
-                                            : Colors.white,
-                                        width: 1.5),
+                              Stack(
+                                children: [
+                                  Container(
+                                    width: 54,
+                                    height: 54,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                          color: accentGold, width: 2),
+                                    ),
+                                    child: ClipOval(
+                                      child: supImg.isNotEmpty
+                                          ? CachedNetworkImage(
+                                              imageUrl: supImg,
+                                              fit: BoxFit.cover,
+                                              memCacheWidth: 120,
+                                              errorWidget: (_, __, ___) =>
+                                                  _buildAvatarFallback(
+                                                      widget.supervisorName,
+                                                      true),
+                                            )
+                                          : _buildAvatarFallback(
+                                              widget.supervisorName, true),
+                                    ),
                                   ),
-                                  child: const Icon(Icons.star_rounded,
-                                      size: 10, color: Colors.white),
-                                ),
+                                  Positioned(
+                                    bottom: 0,
+                                    left: 0,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(3),
+                                      decoration: BoxDecoration(
+                                        color: accentGold,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                            color: isDark
+                                                ? const Color(0xff0f172a)
+                                                : Colors.white,
+                                            width: 1.5),
+                                      ),
+                                      child: const Icon(Icons.star_rounded,
+                                          size: 10, color: Colors.white),
+                                    ),
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
-                          const SizedBox(width: 13),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
+                              const SizedBox(width: 13),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Expanded(
-                                      child: Text(
-                                        widget.supervisorName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontFamily: 'Cairo',
-                                          fontSize: 14.5,
-                                          fontWeight: FontWeight.w900,
-                                          color: isDark
-                                              ? Colors.white
-                                              : primaryColor,
-                                        ),
-                                      ),
-                                    ),
-                                    if (timeStr.isNotEmpty)
-                                      Text(
-                                        timeStr,
-                                        style: TextStyle(
-                                          fontFamily: 'Cairo',
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.bold,
-                                          color: unread > 0
-                                              ? accentGold
-                                              : (isDark
-                                                  ? Colors.white54
-                                                  : Colors.grey.shade600),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                                const SizedBox(height: 3),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        lastMsg,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontFamily: 'Cairo',
-                                          fontSize: 12,
-                                          fontWeight: unread > 0
-                                              ? FontWeight.bold
-                                              : FontWeight.w500,
-                                          color: unread > 0
-                                              ? (isDark
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            widget.supervisorName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontFamily: 'Cairo',
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w900,
+                                              color: isDark
                                                   ? Colors.white
-                                                  : Colors.black87)
-                                              : (isDark
-                                                  ? Colors.white60
-                                                  : Colors.grey.shade700),
-                                        ),
-                                      ),
-                                    ),
-                                    if (unread > 0) ...[
-                                      const SizedBox(width: 8),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 8, vertical: 2),
-                                        decoration: BoxDecoration(
-                                          color: accentGold,
-                                          borderRadius:
-                                              BorderRadius.circular(12),
-                                        ),
-                                        child: Text(
-                                          '$unread',
-                                          style: const TextStyle(
-                                            fontFamily: 'Cairo',
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.bold,
-                                            color: Colors.white,
+                                                  : primaryColor,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                    ],
+                                        if (timeStr.isNotEmpty)
+                                          Text(
+                                            timeStr,
+                                            style: TextStyle(
+                                              fontFamily: 'Cairo',
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.bold,
+                                              color: unread > 0
+                                                  ? accentGold
+                                                  : (isDark
+                                                      ? Colors.white54
+                                                      : Colors.grey.shade600),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            lastMsg,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontFamily: 'Cairo',
+                                              fontSize: 12,
+                                              fontStyle: isLastDeleted
+                                                  ? FontStyle.italic
+                                                  : FontStyle.normal,
+                                              fontWeight: unread > 0
+                                                  ? FontWeight.bold
+                                                  : FontWeight.w500,
+                                              color: isLastDeleted
+                                                  ? (isDark
+                                                      ? Colors.white38
+                                                      : Colors.grey.shade500)
+                                                  : (unread > 0
+                                                      ? (isDark
+                                                          ? Colors.white
+                                                          : Colors.black87)
+                                                      : (isDark
+                                                          ? Colors.white60
+                                                          : Colors
+                                                              .grey.shade700)),
+                                            ),
+                                          ),
+                                        ),
+                                        if (unread > 0) ...[
+                                          const SizedBox(width: 8),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 8, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: accentGold,
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                            ),
+                                            child: Text(
+                                              '$unread',
+                                              style: const TextStyle(
+                                                fontFamily: 'Cairo',
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.bold,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
                                   ],
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
-                    ),
+                        ),
+                      );
+                    },
                   );
                 },
               );
@@ -996,13 +1053,18 @@ class _PeerConversationTile extends StatefulWidget {
 
 class _PeerConversationTileState extends State<_PeerConversationTile> {
   late final Stream<DocumentSnapshot> _chatStream;
+  late final Stream<QuerySnapshot> _latestMsgStream;
 
   @override
   void initState() {
     super.initState();
-    _chatStream = FirebaseFirestore.instance
-        .collection('chats')
-        .doc(widget.peerChatId)
+    final chatDocRef =
+        FirebaseFirestore.instance.collection('chats').doc(widget.peerChatId);
+    _chatStream = chatDocRef.snapshots();
+    _latestMsgStream = chatDocRef
+        .collection('messages')
+        .orderBy('timestamp', descending: true)
+        .limit(1)
         .snapshots();
   }
 
@@ -1011,149 +1073,195 @@ class _PeerConversationTileState extends State<_PeerConversationTile> {
     return StreamBuilder<DocumentSnapshot>(
       stream: _chatStream,
       builder: (context, chatSnap) {
-        String lastMsg = 'زميلك في الدورة الحالية • اضغط للمراسلة';
-        String timeStr = '';
-        int unread = 0;
+        return StreamBuilder<QuerySnapshot>(
+          stream: _latestMsgStream,
+          builder: (context, latestSnap) {
+            String lastMsg = 'زميلك في الدورة الحالية • اضغط للمراسلة';
+            String timeStr = '';
+            int unread = 0;
+            bool isLastDeleted = false;
 
-        if (chatSnap.hasData && chatSnap.data!.exists) {
-          final cData = chatSnap.data!.data() as Map<String, dynamic>;
-          final rawLast = (cData['lastMessage']?.toString() ?? '').trim();
-          if (rawLast.isNotEmpty) {
-            final prefix = widget.formatSenderPrefix(cData);
-            lastMsg = '$prefix$rawLast';
-          }
-          timeStr = widget.formatTime(cData['lastMessageTime'] as Timestamp?);
-          final unreadKey = 'unreadBy_${widget.currentStudentId}';
-          unread =
-              (cData[unreadKey] is num) ? (cData[unreadKey] as num).toInt() : 0;
-        }
+            bool actualLatestIsDeleted = false;
+            if (latestSnap.hasData && latestSnap.data!.docs.isNotEmpty) {
+              final latestData =
+                  latestSnap.data!.docs.first.data() as Map<String, dynamic>;
+              if (latestData['isDeleted'] == true) {
+                actualLatestIsDeleted = true;
+              }
+            }
 
-        return Container(
-          margin: const EdgeInsets.only(bottom: 10),
-          child: GestureDetector(
-            onTap: widget.onTap,
-            child: widget.fastCard(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              borderRadius: 22,
-              child: Row(
-                children: [
-                  Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: widget.isDark
-                            ? Colors.white24
-                            : widget.primaryColor.withOpacity(0.25),
-                        width: 1.5,
-                      ),
-                    ),
-                    child: ClipOval(
-                      child: widget.peerImg.isNotEmpty
-                          ? CachedNetworkImage(
-                              imageUrl: widget.peerImg,
-                              fit: BoxFit.cover,
-                              memCacheWidth: 110,
-                              errorWidget: (_, __, ___) =>
-                                  widget.avatarFallback,
-                            )
-                          : widget.avatarFallback,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                widget.peerName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: 'Cairo',
-                                  fontSize: 13.8,
-                                  fontWeight: FontWeight.w800,
-                                  color: widget.isDark
-                                      ? Colors.white
-                                      : widget.primaryColor,
-                                ),
-                              ),
-                            ),
-                            if (timeStr.isNotEmpty)
-                              Text(
-                                timeStr,
-                                style: TextStyle(
-                                  fontFamily: 'Cairo',
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.bold,
-                                  color: unread > 0
-                                      ? widget.accentGold
-                                      : (widget.isDark
-                                          ? Colors.white54
-                                          : Colors.grey.shade600),
-                                ),
-                              ),
-                          ],
+            if (chatSnap.hasData && chatSnap.data!.exists) {
+              final cData = chatSnap.data!.data() as Map<String, dynamic>;
+              final rawLast = (cData['lastMessage']?.toString() ?? '').trim();
+
+              if (actualLatestIsDeleted) {
+                isLastDeleted = true;
+                final prefix = widget.formatSenderPrefix(cData);
+                lastMsg = '${prefix}🚫 تم حذف هذه الرسالة';
+
+                if (cData['lastMessageDeleted'] != true) {
+                  FirebaseFirestore.instance
+                      .collection('chats')
+                      .doc(widget.peerChatId)
+                      .set({
+                    'lastMessage': '🚫 تم حذف هذه الرسالة',
+                    'lastMessageDeleted': true,
+                  }, SetOptions(merge: true)).catchError((_) {});
+                }
+              } else {
+                isLastDeleted = cData['lastMessageDeleted'] == true ||
+                    rawLast.contains('تم حذف هذه الرسالة');
+
+                if (rawLast.isNotEmpty) {
+                  final prefix = widget.formatSenderPrefix(cData);
+                  lastMsg = '$prefix$rawLast';
+                }
+              }
+
+              timeStr =
+                  widget.formatTime(cData['lastMessageTime'] as Timestamp?);
+              final unreadKey = 'unreadBy_${widget.currentStudentId}';
+              unread = (cData[unreadKey] is num)
+                  ? (cData[unreadKey] as num).toInt()
+                  : 0;
+            }
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              child: GestureDetector(
+                onTap: widget.onTap,
+                child: widget.fastCard(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  borderRadius: 22,
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: widget.isDark
+                                ? Colors.white24
+                                : widget.primaryColor.withOpacity(0.25),
+                            width: 1.5,
+                          ),
                         ),
-                        const SizedBox(height: 2),
-                        Row(
+                        child: ClipOval(
+                          child: widget.peerImg.isNotEmpty
+                              ? CachedNetworkImage(
+                                  imageUrl: widget.peerImg,
+                                  fit: BoxFit.cover,
+                                  memCacheWidth: 110,
+                                  errorWidget: (_, __, ___) =>
+                                      widget.avatarFallback,
+                                )
+                              : widget.avatarFallback,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: Text(
-                                lastMsg,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: 'Cairo',
-                                  fontSize: 11.5,
-                                  fontWeight: unread > 0
-                                      ? FontWeight.bold
-                                      : FontWeight.w500,
-                                  color: unread > 0
-                                      ? (widget.isDark
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    widget.peerName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: 'Cairo',
+                                      fontSize: 13.8,
+                                      fontWeight: FontWeight.w800,
+                                      color: widget.isDark
                                           ? Colors.white
-                                          : Colors.black87)
-                                      : (widget.isDark
-                                          ? Colors.white60
-                                          : Colors.grey.shade600),
-                                ),
-                              ),
-                            ),
-                            if (unread > 0) ...[
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 7, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: widget.primaryColor,
-                                  borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(
-                                      color: widget.accentGold, width: 1),
-                                ),
-                                child: Text(
-                                  '$unread',
-                                  style: TextStyle(
-                                    fontFamily: 'Cairo',
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: widget.accentGold,
+                                          : widget.primaryColor,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                                if (timeStr.isNotEmpty)
+                                  Text(
+                                    timeStr,
+                                    style: TextStyle(
+                                      fontFamily: 'Cairo',
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                      color: unread > 0
+                                          ? widget.accentGold
+                                          : (widget.isDark
+                                              ? Colors.white54
+                                              : Colors.grey.shade600),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    lastMsg,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: 'Cairo',
+                                      fontSize: 11.5,
+                                      fontStyle: isLastDeleted
+                                          ? FontStyle.italic
+                                          : FontStyle.normal,
+                                      fontWeight: unread > 0
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
+                                      color: isLastDeleted
+                                          ? (widget.isDark
+                                              ? Colors.white38
+                                              : Colors.grey.shade500)
+                                          : (unread > 0
+                                              ? (widget.isDark
+                                                  ? Colors.white
+                                                  : Colors.black87)
+                                              : (widget.isDark
+                                                  ? Colors.white60
+                                                  : Colors.grey.shade600)),
+                                    ),
+                                  ),
+                                ),
+                                if (unread > 0) ...[
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: widget.primaryColor,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                          color: widget.accentGold, width: 1),
+                                    ),
+                                    child: Text(
+                                      '$unread',
+                                      style: TextStyle(
+                                        fontFamily: 'Cairo',
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: widget.accentGold,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
                           ],
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -1560,6 +1668,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
         'supervisorId': widget.target.targetId,
         'supervisorName': widget.target.targetName,
         'lastMessage': preview,
+        'lastMessageDeleted': false,
         'lastMessageTime': FieldValue.serverTimestamp(),
         'lastSenderType': 'parent',
         'lastSenderId': widget.currentStudentId,
@@ -1584,6 +1693,7 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
         'chatType': 'peer',
         'participants': [widget.currentStudentId, widget.target.targetId],
         'lastMessage': preview,
+        'lastMessageDeleted': false,
         'lastMessageTime': FieldValue.serverTimestamp(),
         'lastSenderId': widget.currentStudentId,
         'lastSenderName': widget.currentStudentName,
@@ -1706,35 +1816,40 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
     if (updatedText != null &&
         updatedText.isNotEmpty &&
         updatedText != currentText) {
-      await FirebaseFirestore.instance
+      final chatRef = FirebaseFirestore.instance
           .collection('chats')
-          .doc(widget.target.chatId)
-          .collection('messages')
-          .doc(messageId)
-          .set({
+          .doc(widget.target.chatId);
+
+      await chatRef.collection('messages').doc(messageId).set({
         'text': updatedText,
         'edited': true,
         'editedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
 
-      await FirebaseFirestore.instance
-          .collection('chats')
-          .doc(widget.target.chatId)
-          .set({
-        'lastMessage': updatedText,
-      }, SetOptions(merge: true));
+      final latestSnap = await chatRef
+          .collection('messages')
+          .orderBy('timestamp', descending: true)
+          .limit(1)
+          .get();
+
+      if (latestSnap.docs.isNotEmpty &&
+          latestSnap.docs.first.id == messageId) {
+        await chatRef.set({
+          'lastMessage': updatedText,
+          'lastMessageDeleted': false,
+        }, SetOptions(merge: true));
+      }
 
       HapticFeedback.lightImpact();
     }
   }
 
   Future<void> _markMessageAsDeleted(String messageId) async {
-    await FirebaseFirestore.instance
+    final chatRef = FirebaseFirestore.instance
         .collection('chats')
-        .doc(widget.target.chatId)
-        .collection('messages')
-        .doc(messageId)
-        .set({
+        .doc(widget.target.chatId);
+
+    await chatRef.collection('messages').doc(messageId).set({
       'isDeleted': true,
       'deletedAt': FieldValue.serverTimestamp(),
       'text': '',
@@ -1743,6 +1858,19 @@ class _LiquidConversationViewState extends State<_LiquidConversationView> {
       'duration': FieldValue.delete(),
       'reactions': {},
     }, SetOptions(merge: true));
+
+    final latestSnap = await chatRef
+        .collection('messages')
+        .orderBy('timestamp', descending: true)
+        .limit(1)
+        .get();
+
+    if (latestSnap.docs.isNotEmpty && latestSnap.docs.first.id == messageId) {
+      await chatRef.set({
+        'lastMessage': '🚫 تم حذف هذه الرسالة',
+        'lastMessageDeleted': true,
+      }, SetOptions(merge: true));
+    }
 
     HapticFeedback.mediumImpact();
   }

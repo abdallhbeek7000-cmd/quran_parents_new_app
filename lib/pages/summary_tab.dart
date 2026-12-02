@@ -55,6 +55,26 @@ class SummaryTab extends StatelessWidget {
     return DateTime(2000);
   }
 
+  Stream<QuerySnapshot>? _buildLiveStudentStream() {
+    final serial = studentData['serial'];
+    if (serial != null && serial.toString().trim().isNotEmpty) {
+      return FirebaseFirestore.instance
+          .collection('students')
+          .where('serial', isEqualTo: serial)
+          .limit(1)
+          .snapshots();
+    }
+    final phone = studentData['phone']?.toString().trim() ?? '';
+    if (phone.isNotEmpty && phone != '---') {
+      return FirebaseFirestore.instance
+          .collection('students')
+          .where('phone', isEqualTo: phone)
+          .limit(1)
+          .snapshots();
+    }
+    return null;
+  }
+
   Future<Map<String, dynamic>?> _fetchActiveCycleInfo() async {
     try {
       var activeSnap =
@@ -80,12 +100,13 @@ class SummaryTab extends StatelessWidget {
     return null;
   }
 
-  String _resolveCycleName(Map<String, dynamic>? cycleData) {
+  String _resolveCycleName(
+      Map<String, dynamic> liveStudentData, Map<String, dynamic>? cycleData) {
     final rawName = cycleData?['name'] ??
         cycleData?['title'] ??
         cycleData?['cycleName'] ??
-        studentData['cycleName'] ??
-        studentData['cycleTitle'] ??
+        liveStudentData['cycleName'] ??
+        liveStudentData['cycleTitle'] ??
         '';
     return rawName.toString().trim();
   }
@@ -104,12 +125,13 @@ class SummaryTab extends StatelessWidget {
   }
 
   /// استخراج خريطة {اليوم: الفترة} من scheduleByDay أو الحقول البديلة
-  Map<String, String> _resolveDayPeriodMap(Map<String, dynamic>? cycleData) {
+  Map<String, String> _resolveDayPeriodMap(
+      Map<String, dynamic> liveStudentData, Map<String, dynamic>? cycleData) {
     final Map<String, String> result = {};
 
-    final dynamic rawScheduleMap = studentData['scheduleByDay'] ??
-        studentData['daySchedules'] ??
-        studentData['scheduleDetails'] ??
+    final dynamic rawScheduleMap = liveStudentData['scheduleByDay'] ??
+        liveStudentData['daySchedules'] ??
+        liveStudentData['scheduleDetails'] ??
         cycleData?['scheduleByDay'];
 
     if (rawScheduleMap is Map) {
@@ -125,13 +147,13 @@ class SummaryTab extends StatelessWidget {
     }
 
     if (result.isEmpty) {
-      final dynamic rawDays = studentData['attendanceDays'] ??
-          studentData['studyDays'] ??
-          studentData['days'] ??
+      final dynamic rawDays = liveStudentData['attendanceDays'] ??
+          liveStudentData['studyDays'] ??
+          liveStudentData['days'] ??
           cycleData?['attendanceDays'];
 
-      final fallbackPeriod = (studentData['period'] ??
-              studentData['shift'] ??
+      final fallbackPeriod = (liveStudentData['period'] ??
+              liveStudentData['shift'] ??
               cycleData?['period'] ??
               'عصراً')
           .toString()
@@ -174,7 +196,7 @@ class SummaryTab extends StatelessWidget {
     }
 
     return grouped.entries
-        .map((e) => {
+        .map<Map<String, dynamic>>((e) => {
               'period': e.key,
               'days': e.value,
             })
@@ -214,65 +236,92 @@ class SummaryTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<Map<String, dynamic>?>(
-      future: _fetchActiveCycleInfo(),
-      builder: (context, cycleSnap) {
-        String? activeCycleId = cycleSnap.data?['id']?.toString();
-        Map<String, dynamic>? activeCycleData =
-            cycleSnap.data?['data'] as Map<String, dynamic>?;
-        final String activeCycleName = _resolveCycleName(activeCycleData);
+    final liveStudentStream = _buildLiveStudentStream();
 
-        final Map<String, String> dayPeriodMap =
-            _resolveDayPeriodMap(activeCycleData);
-        final List<Map<String, dynamic>> groupedPeriods =
-            _groupDaysByPeriod(dayPeriodMap);
+    return StreamBuilder<QuerySnapshot>(
+      stream: liveStudentStream,
+      builder: (context, liveStudentSnap) {
+        QueryDocumentSnapshot<Map<String, dynamic>>? liveDoc;
+        if (liveStudentSnap.hasData &&
+            liveStudentSnap.data!.docs.isNotEmpty) {
+            liveDoc = liveStudentSnap.data!.docs.first
+              as QueryDocumentSnapshot<Map<String, dynamic>>;
+        }
 
-        return SingleChildScrollView(
-          physics: const BouncingScrollPhysics(
-              parent: AlwaysScrollableScrollPhysics()),
-          padding: const EdgeInsets.only(bottom: 120, top: 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildDailyInspiration(),
-              _buildDigitalGlassID(
-                  studentData, activeCycleId, activeCycleName),
-              _buildScheduleAndPeriodShowcase(dayPeriodMap, groupedPeriods),
-              _buildStudentPointsWallet(context, activeCycleId),
-              _buildQuranProgressSection(activeCycleId),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(22, 16, 22, 10),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 5,
-                      height: 20,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [goldColor, primaryColor],
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
+        final Map<String, dynamic> effectiveStudentData = {
+          ...studentData,
+          if (liveDoc != null) ...liveDoc.data(),
+        };
+
+        return FutureBuilder<Map<String, dynamic>?>(
+          future: _fetchActiveCycleInfo(),
+          builder: (context, cycleSnap) {
+            String? activeCycleId = cycleSnap.data?['id']?.toString();
+            Map<String, dynamic>? activeCycleData =
+                cycleSnap.data?['data'] as Map<String, dynamic>?;
+            final String activeCycleName =
+                _resolveCycleName(effectiveStudentData, activeCycleData);
+
+            final Map<String, String> dayPeriodMap =
+                _resolveDayPeriodMap(effectiveStudentData, activeCycleData);
+            final List<Map<String, dynamic>> groupedPeriods =
+                _groupDaysByPeriod(dayPeriodMap);
+
+            return SingleChildScrollView(
+              physics: const BouncingScrollPhysics(
+                  parent: AlwaysScrollableScrollPhysics()),
+              padding: const EdgeInsets.only(bottom: 120, top: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildDailyInspiration(),
+                  _buildDigitalGlassID(
+                      effectiveStudentData, activeCycleId, activeCycleName),
+                  _buildScheduleAndPeriodShowcase(
+                      dayPeriodMap, groupedPeriods),
+                  _buildStudentPointsWallet(
+                    context,
+                    activeCycleId,
+                    effectiveStudentData,
+                    liveDoc,
+                  ),
+                  _buildQuranProgressSection(
+                      effectiveStudentData, activeCycleId),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(22, 16, 22, 10),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 5,
+                          height: 20,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [goldColor, primaryColor],
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                            ),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
                         ),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
+                        const SizedBox(width: 10),
+                        Text(
+                          "لوحة الأداء والإحصائيات الحية",
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 14.5,
+                            fontFamily: 'Cairo',
+                            color: isDarkMode ? Colors.white : primaryColor,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 10),
-                    Text(
-                      "لوحة الأداء والإحصائيات الحية",
-                      style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        fontSize: 14.5,
-                        fontFamily: 'Cairo',
-                        color: isDarkMode ? Colors.white : primaryColor,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  _buildParentStatsDashboard(),
+                  const SizedBox(height: 30),
+                ],
               ),
-              _buildParentStatsDashboard(),
-              const SizedBox(height: 30),
-            ],
-          ),
+            );
+          },
         );
       },
     );
@@ -945,8 +994,14 @@ class SummaryTab extends StatelessWidget {
   }
 
   Widget _buildStudentPointsWallet(
-      BuildContext context, String? activeCycleId) {
-    int currentPoints = studentData['points'] ?? 0;
+    BuildContext context,
+    String? activeCycleId,
+    Map<String, dynamic> liveData,
+    QueryDocumentSnapshot? liveDoc,
+  ) {
+    final rawPoints = liveData['points'];
+    final int currentPoints =
+        rawPoints is num ? rawPoints.toInt() : int.tryParse('$rawPoints') ?? 0;
 
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
@@ -955,7 +1010,15 @@ class SummaryTab extends StatelessWidget {
         child: InkWell(
           borderRadius: BorderRadius.circular(25),
           onTap: () async {
-            var exactSerial = studentData['serial'];
+            if (liveDoc != null && context.mounted) {
+              Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (context) =>
+                          StudentRewardsPage(studentDoc: liveDoc)));
+              return;
+            }
+            var exactSerial = liveData['serial'];
             var snap = await FirebaseFirestore.instance
                 .collection('students')
                 .where('serial', isEqualTo: exactSerial)
@@ -1020,9 +1083,12 @@ class SummaryTab extends StatelessWidget {
                   ],
                 ),
                 TweenAnimationBuilder<double>(
-                  tween: Tween<double>(begin: 0, end: currentPoints.toDouble()),
-                  duration: const Duration(milliseconds: 1200),
-                  curve: Curves.easeOutBack,
+                  key: ValueKey<int>(currentPoints),
+                  tween: Tween<double>(
+                      begin: currentPoints.toDouble(),
+                      end: currentPoints.toDouble()),
+                  duration: const Duration(milliseconds: 500),
+                  curve: Curves.easeOutCubic,
                   builder: (context, value, child) {
                     return Text(
                       value.toStringAsFixed(0),
@@ -1336,8 +1402,9 @@ class SummaryTab extends StatelessWidget {
     return maxVal;
   }
 
-  Widget _buildQuranProgressSection(String? activeCycleId) {
-    bool isCompleted = studentData['studentType'] == 'completed';
+  Widget _buildQuranProgressSection(
+      Map<String, dynamic> liveStudentData, String? activeCycleId) {
+    bool isCompleted = liveStudentData['studentType'] == 'completed';
     double savedPages = 0.0;
 
     var sortedSessions = <QueryDocumentSnapshot>[];
@@ -1389,10 +1456,10 @@ class SummaryTab extends StatelessWidget {
         }
       }
     } else {
-      if (studentData.containsKey('customLastPage') &&
-          studentData['customLastPage'] != null) {
+      if (liveStudentData.containsKey('customLastPage') &&
+          liveStudentData['customLastPage'] != null) {
         double customVal =
-            double.tryParse(studentData['customLastPage'].toString()) ?? 0.0;
+            double.tryParse(liveStudentData['customLastPage'].toString()) ?? 0.0;
         if (customVal > 0) {
           savedPages = customVal;
         }
@@ -1422,12 +1489,12 @@ class SummaryTab extends StatelessWidget {
       }
 
       if (savedPages == 0) {
-        savedPages =
-            double.tryParse(studentData['memorizedPages']?.toString() ?? '') ??
-                double.tryParse(studentData['end_page']?.toString() ?? '') ??
-                double.tryParse(studentData['lastPage']?.toString() ?? '') ??
-                double.tryParse(studentData['pagesCount']?.toString() ?? '') ??
-                0.0;
+        savedPages = double.tryParse(
+                liveStudentData['memorizedPages']?.toString() ?? '') ??
+            double.tryParse(liveStudentData['end_page']?.toString() ?? '') ??
+            double.tryParse(liveStudentData['lastPage']?.toString() ?? '') ??
+            double.tryParse(liveStudentData['pagesCount']?.toString() ?? '') ??
+            0.0;
       }
     }
 
